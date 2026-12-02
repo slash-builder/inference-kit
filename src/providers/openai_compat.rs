@@ -18,12 +18,23 @@
 //! does not catch code, JSON or CJK between one and two contexts long, nor a cached repeat), and the field's documentation says exactly
 //! what it does and does not catch. Set the server's context explicitly, or use an engine that answers an over-long prompt with an error.
 //!
+//! **Remote-proxied models.** A local Ollama also lists "cloud" models (`kimi-k2.6:cloud`, `gpt-oss:120b-cloud`) that it only forwards
+//! to ollama.com. The address is loopback, so the locality check passes, but the content leaves the home. The adapter therefore reports
+//! such a provider as [`Locality::Saas`] (so the egress policy needs an explicit allow rule for it, default deny), labels such models
+//! Saas when listing them ([`OpenAiCompatAdapter::model_locality`], [`OpenAiCompatAdapter::list_models_with_locality`]), and **refuses
+//! to send** to one ([`ProviderError::EgressRefused`]) unless the caller opted in with
+//! [`OpenAiCompatAdapter::allow_remote_proxied_models`], which it should do only when its egress policy holds such a rule.
+//!
+//! **Bounded replies.** A chat or embedding reply is read up to [`MAX_RESPONSE_BYTES`] (1 MiB) and no further, whether or not it
+//! announces its length; a longer one, or one that is not the JSON object the endpoint promises (missing `choices`/`message`/`data`,
+//! content that is not a string, a vector entry that is not a number) is [`ProviderError::InvalidResponse`], never an empty answer.
+//!
 //! Not in this slice: streaming, tool calls, images, structured output, capacity probing (`/api/ps`). Tested against wiremock; one
 //! `#[ignore]` test runs against a real local Ollama.
 
 use crate::budget::Usage;
 use crate::credentials::CredentialSource;
-use crate::egress::{Locality, ProviderInfo};
+use crate::egress::{effective_locality, Locality, ProviderInfo};
 use crate::modality::{EmbeddingResponse, Output, Request, RequestKind};
 use crate::model_card::{Cap, CardSource, ModelCard};
 use crate::provider::{FinishReason, ProviderAdapter, ProviderError, ProviderReply};
@@ -115,6 +126,8 @@ pub struct OpenAiCompatAdapter {
     creds: Option<Arc<dyn CredentialSource>>,
     budget: Option<Budget>,
     http: reqwest::Client,
+    /// Has the caller opted in to sending to a remote-proxied model through a Device or Home address? Default `false`.
+    allow_remote_proxied: bool,
 }
 
 impl fmt::Debug for OpenAiCompatAdapter {
@@ -399,10 +412,16 @@ impl OpenAiCompatAdapter {
         let http = tweak(builder)
             .build()
             .map_err(|_| ConfigError::HttpClient)?;
+        // where the content really goes: a Device or Home server asked for a model it only proxies elsewhere sends it out of the home
+        let locality = std::iter::once(cfg.model.as_str())
+            .chain(cfg.embedding_model.as_deref())
+            .map(|m| effective_locality(cfg.locality, m))
+            .find(|l| *l != cfg.locality)
+            .unwrap_or(cfg.locality);
         Ok(Self {
             info: ProviderInfo {
                 provider_id: cfg.provider_id.clone(),
-                locality: cfg.locality,
+                locality,
                 kinds,
             },
             cfg,
@@ -410,7 +429,32 @@ impl OpenAiCompatAdapter {
             creds,
             budget,
             http,
+            allow_remote_proxied: false,
         })
+    }
+
+    /// Opt in to sending to a [remote-proxied](crate::egress::is_remote_proxied_model) model (an Ollama `:cloud` model) through this Device or Home
+    /// provider. Without it every such request is refused with [`ProviderError::EgressRefused`] before anything is sent.
+    ///
+    /// This does **not** make the provider local: it is still reported as [`Locality::Saas`], so through
+    /// [`crate::provider::run_chain`] the egress policy must also hold an explicit allow rule for it. Call this only when it does.
+    pub fn allow_remote_proxied_models(mut self) -> Self {
+        self.allow_remote_proxied = true;
+        self
+    }
+
+    /// Where content sent to `model_id` through this provider goes: [`Locality::Saas`] for a remote-proxied model on a Device or Home
+    /// server, the declared locality otherwise.
+    pub fn model_locality(&self, model_id: &str) -> Locality {
+        effective_locality(self.cfg.locality, model_id)
+    }
+
+    /// Refuse, before anything is reserved or sent, a model whose content would leave the home through a provider declared local.
+    fn check_model_stays_home(&self, model_id: &str) -> Result<(), ProviderError> {
+        if self.model_locality(model_id) != self.cfg.locality && !self.allow_remote_proxied {
+            return Err(ProviderError::EgressRefused);
+        }
+        Ok(())
     }
 
     /// The URL of an endpoint, derived from the base URL that was parsed and classified when the adapter was built: the scheme, host and
@@ -478,6 +522,46 @@ impl OpenAiCompatAdapter {
         model_ids(&body, "data", "id")
     }
 
+    /// [`OpenAiCompatAdapter::list_models`], each id with where content sent to it goes ([`OpenAiCompatAdapter::model_locality`]): a
+    /// remote-proxied model on a local server is [`Locality::Saas`], not the server's locality.
+    pub async fn list_models_with_locality(
+        &self,
+    ) -> Result<Vec<(String, Locality)>, ProviderError> {
+        Ok(self.with_locality(self.list_models().await?))
+    }
+
+    /// [`OpenAiCompatAdapter::list_ollama_models`], each id with where content sent to it goes.
+    pub async fn list_ollama_models_with_locality(
+        &self,
+    ) -> Result<Vec<(String, Locality)>, ProviderError> {
+        Ok(self.with_locality(self.list_ollama_models().await?))
+    }
+
+    /// [`OpenAiCompatAdapter::discover_models`], each card with where content sent to its model goes.
+    pub async fn discover_models_with_locality(
+        &self,
+        today: &str,
+    ) -> Result<Vec<(ModelCard, Locality)>, ProviderError> {
+        Ok(self
+            .discover_models(today)
+            .await?
+            .into_iter()
+            .map(|c| {
+                let l = self.model_locality(&c.model_id);
+                (c, l)
+            })
+            .collect())
+    }
+
+    fn with_locality(&self, ids: Vec<String>) -> Vec<(String, Locality)> {
+        ids.into_iter()
+            .map(|id| {
+                let l = self.model_locality(&id);
+                (id, l)
+            })
+            .collect()
+    }
+
     /// The models an Ollama server has pulled, from its native `GET /api/tags` (`{"models": [{"name": ..}, ..]}`). Same transport rules
     /// and the same bounds as [`OpenAiCompatAdapter::list_models`].
     pub async fn list_ollama_models(&self) -> Result<Vec<String>, ProviderError> {
@@ -537,22 +621,41 @@ impl OpenAiCompatAdapter {
         let resp = rb.send().await.map_err(transport_failure)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = resp.text().await.map_err(transport_failure)?;
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // never more than the cap in memory, announced length or not
+        let bytes = read_capped(resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(transport_failure)?;
         if status != 200 {
-            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished
+            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished; an
+            // oversized or unreadable error body is not read, the status alone classifies it
+            let parsed = bytes
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null);
             return Err(PostFailure {
                 err: classify(status, retry, &parsed),
                 maybe_billed: super::status_may_have_been_billed(status),
             });
         }
-        Ok((sent, parsed, text.len() as u64))
+        // a 200 was answered, so it may have been billed; one that is too large, not JSON or not an object is not an answer
+        let invalid = PostFailure {
+            err: ProviderError::InvalidResponse,
+            maybe_billed: true,
+        };
+        let Some(bytes) = bytes else {
+            return Err(invalid);
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) if v.is_object() => Ok((sent, v, bytes.len() as u64)),
+            _ => Err(invalid),
+        }
     }
 
     async fn chat(
         &self,
         p: &crate::types::InferenceParams,
     ) -> Result<ProviderReply, ProviderError> {
+        self.check_model_stays_home(&self.cfg.model)?;
         let max_tokens = if p.max_tokens == 0 {
             self.cfg.default_max_tokens
         } else {
@@ -620,24 +723,7 @@ impl OpenAiCompatAdapter {
                 return Err(ProviderError::ContextOverflow);
             }
         }
-        let choice = &resp["choices"][0];
-        let message = &choice["message"];
-        let refused = message["refusal"].as_str().is_some_and(|s| !s.is_empty());
-        let finish = if refused {
-            FinishReason::Refusal
-        } else {
-            match choice["finish_reason"].as_str().unwrap_or("stop") {
-                "length" => FinishReason::Length,
-                "tool_calls" | "function_call" => FinishReason::ToolCalls,
-                "content_filter" => FinishReason::ContentFilter,
-                _ => FinishReason::Stop,
-            }
-        };
-        let text = if refused {
-            message["refusal"].as_str().unwrap_or("")
-        } else {
-            message["content"].as_str().unwrap_or("")
-        };
+        let (finish, text) = chat_answer(&resp)?;
         let served = resp["model"]
             .as_str()
             .unwrap_or(&self.cfg.model)
@@ -670,6 +756,7 @@ impl OpenAiCompatAdapter {
             .embedding_model
             .as_deref()
             .ok_or(ProviderError::Other)?;
+        self.check_model_stays_home(model)?;
         // a remote embedding call is paid for like a chat call: reserve first, refuse before sending if it does not fit
         let reservation = match &self.budget {
             Some(b) => Some(b.ledger.reserve(b.embedding_worst_case(&p.inputs))?),
@@ -707,26 +794,9 @@ impl OpenAiCompatAdapter {
                 None => b.ledger.settle_reserved(r),
             }
         }
-        let mut vectors: Vec<Vec<f32>> = resp["data"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|d| {
-                        d["embedding"]
-                            .as_array()
-                            .map(|v| {
-                                v.iter()
-                                    .filter_map(Value::as_f64)
-                                    .map(|x| x as f32)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut vectors = embedding_vectors(&resp)?;
         if vectors.len() != p.inputs.len() || vectors.iter().any(Vec::is_empty) {
-            return Err(ProviderError::Other);
+            return Err(ProviderError::InvalidResponse);
         }
         if p.normalize {
             for v in &mut vectors {
@@ -755,6 +825,77 @@ impl OpenAiCompatAdapter {
         })
     }
 }
+
+/// What a chat completion reply says: how it finished and its text. **Fails closed** ([`ProviderError::InvalidResponse`]) on anything
+/// that is not the documented shape: `choices` missing, not an array or empty; the first choice or its `message` not an object; a
+/// `finish_reason` or `refusal` present but not a string; or `content` that is not a string. The one exception is a `content_filter`
+/// finish, whose content may be `null`: the filter is the result (it ends the chain), and its text is empty because there is none.
+fn chat_answer(resp: &Value) -> Result<(FinishReason, String), ProviderError> {
+    let bad = ProviderError::InvalidResponse;
+    let choice = resp
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .filter(|c| c.is_object())
+        .ok_or(bad.clone())?;
+    let message = choice
+        .get("message")
+        .filter(|m| m.is_object())
+        .ok_or(bad.clone())?;
+    let finish_reason = match choice.get("finish_reason") {
+        None | Some(Value::Null) => "stop",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err(bad),
+    };
+    match message.get("refusal") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(r)) if !r.is_empty() => return Ok((FinishReason::Refusal, r.clone())),
+        Some(Value::String(_)) => {}
+        Some(_) => return Err(bad),
+    }
+    let finish = match finish_reason {
+        "length" => FinishReason::Length,
+        "tool_calls" | "function_call" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Stop,
+    };
+    match message.get("content") {
+        Some(Value::String(t)) => Ok((finish, t.clone())),
+        None | Some(Value::Null) if finish == FinishReason::ContentFilter => {
+            Ok((finish, String::new()))
+        }
+        _ => Err(bad),
+    }
+}
+
+/// The vectors of an embeddings reply (`{"data": [{"embedding": [f, ..]}, ..]}`). **Fails closed** ([`ProviderError::InvalidResponse`])
+/// on a missing or non-array `data`, an entry without an `embedding` array, or any element that is not a finite number: a vector is never
+/// silently shortened.
+fn embedding_vectors(resp: &Value) -> Result<Vec<Vec<f32>>, ProviderError> {
+    let bad = || ProviderError::InvalidResponse;
+    resp.get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|d| {
+            d.get("embedding")
+                .and_then(Value::as_array)
+                .ok_or_else(bad)?
+                .iter()
+                .map(|x| {
+                    x.as_f64()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f as f32)
+                        .ok_or_else(bad)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The most of a chat or embedding reply that is read (1 MiB, the same as a model listing). A longer reply, announced or not, is
+/// [`ProviderError::InvalidResponse`]: it is never read into memory past this.
+pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 /// The most of a model listing that is read. A large Ollama `/api/tags` entry is well under 1 KB, so this is room for about a thousand
 /// models; anything bigger is not a listing this adapter trusts.
@@ -861,7 +1002,9 @@ mod tests {
     use super::*;
     use crate::budget::{Ledger, Pricing};
     use crate::credentials::InMemoryCredentials;
-    use crate::egress::{AgeBand, Label, Policy, Purpose, SourceKind, Subject, VecSink};
+    use crate::egress::{
+        AgeBand, Label, Policy, ProviderMatch, Purpose, Rule, SourceKind, Subject, VecSink,
+    };
     use crate::modality::EmbeddingParams;
     use crate::model_card::ModelCard;
     use crate::provider::{run_chain, ChainConfig};
@@ -1648,7 +1791,7 @@ mod tests {
                 .call(&req(false))
                 .await
                 .unwrap_err(),
-            ProviderError::Other
+            ProviderError::InvalidResponse
         );
     }
 
@@ -3307,5 +3450,453 @@ mod tests {
             .await;
         let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
         assert_eq!(a.list_models().await, Err(ProviderError::Overloaded));
+    }
+
+    // ---- Sprint 2 / Slice 1.1b: remote-proxied (Ollama `:cloud`) models and bounded, fail-closed chat replies ----
+
+    const CLOUD_IDS: [&str; 6] = [
+        "kimi-k2.6:cloud",
+        "kimi-k2.6:CLOUD",
+        "kimi-k2.6:Cloud",
+        "  kimi-k2.6:cloud  ",
+        "gpt-oss:120b-cloud",
+        "qwen3-coder:480B-CLOUD",
+    ];
+
+    /// A Device (or Home) adapter on the loopback mock `s`, for chat `model`.
+    fn local_for(s: &MockServer, locality: Locality, model: &str) -> OpenAiCompatAdapter {
+        let mut c = cfg(s);
+        c.locality = locality;
+        c.model = model.into();
+        OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cloud_proxied_model_on_a_loopback_server_is_refused_before_anything_is_sent() {
+        for model in CLOUD_IDS {
+            for locality in [Locality::Device, Locality::Home] {
+                let s = answering(chat_ok("leaked", "stop")).await;
+                let a = local_for(&s, locality, model);
+                assert_eq!(a.info().locality, Locality::Saas, "{model:?} {locality:?}");
+                assert_eq!(
+                    a.call(&text("private household notes")).await.unwrap_err(),
+                    ProviderError::EgressRefused,
+                    "{model:?} {locality:?}"
+                );
+                assert_eq!(
+                    s.received_requests().await.unwrap().len(),
+                    0,
+                    "{model:?} {locality:?}: nothing may reach the server"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_proxied_embedding_model_is_refused_and_marks_the_provider_saas() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"embedding":[1.0,0.0]}],"usage":{"prompt_tokens":1}}),
+            ))
+            .mount(&s)
+            .await;
+        let mut c = cfg(&s);
+        c.embedding_model = Some("nomic-embed:CLOUD ".into());
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+        assert_eq!(a.info().locality, Locality::Saas);
+        assert_eq!(
+            a.call(&embed_req(&["secret"])).await.unwrap_err(),
+            ProviderError::EgressRefused
+        );
+        assert_eq!(s.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_local_model_on_the_same_server_is_still_device_and_answers() {
+        for model in ["llama3.2:3b", "cloud:7b", "cloudy", "qwen3:8b-cloudless"] {
+            let s = answering(chat_ok("hi", "stop")).await;
+            let a = local_for(&s, Locality::Device, model);
+            assert_eq!(a.info().locality, Locality::Device, "{model}");
+            assert_eq!(out(&a.call(&text("q")).await.unwrap()), "hi", "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn through_the_executor_a_cloud_proxied_model_needs_an_explicit_saas_rule_and_the_opt_in()
+    {
+        let label = Label::new(
+            SourceKind::HouseholdFile,
+            &["notes"],
+            &[Subject::person("a", AgeBand::Adult)],
+        );
+        let run = |a: OpenAiCompatAdapter, p: Policy| {
+            let label = label.clone();
+            async move {
+                let a: Arc<dyn ProviderAdapter> = Arc::new(a);
+                let sink = VecSink::default();
+                let r = run_chain(
+                    &[a],
+                    &p,
+                    &label,
+                    &text("private"),
+                    &ChainConfig::new(Purpose::Answer, 1),
+                    &sink,
+                )
+                .await;
+                let recs = sink.0.lock().unwrap().clone();
+                (r, recs)
+            }
+        };
+        let explicit = Policy {
+            version: 7,
+            rules: vec![Rule::allow(
+                "ollama-cloud",
+                ProviderMatch::Id("ollama".into()),
+                &["notes"],
+            )],
+        };
+        for model in CLOUD_IDS {
+            // default policy: denied by the policy, the server never sees it, the denial is audited as a SaaS hop
+            let s = answering(chat_ok("leaked", "stop")).await;
+            let (r, recs) = run(local_for(&s, Locality::Device, model), Policy::default()).await;
+            assert!(
+                matches!(r, Err(crate::AiKitError::RequiresShareable { .. })),
+                "{model:?}: {r:?}"
+            );
+            assert_eq!(s.received_requests().await.unwrap().len(), 0, "{model:?}");
+            assert_eq!(recs[0].attempts[0].locality, Locality::Saas);
+            // a rule alone does not make the adapter send: it still refuses without the caller's opt-in
+            let s = answering(chat_ok("leaked", "stop")).await;
+            let (r, _) = run(local_for(&s, Locality::Device, model), explicit.clone()).await;
+            assert!(r.is_err(), "{model:?}");
+            assert_eq!(s.received_requests().await.unwrap().len(), 0, "{model:?}");
+        }
+        // the rule AND the opt-in: sent, and recorded as a remote hop under that rule
+        let s = answering(chat_ok("from the cloud", "stop")).await;
+        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud").allow_remote_proxied_models();
+        assert_eq!(
+            a.info().locality,
+            Locality::Saas,
+            "the opt-in does not make it local"
+        );
+        let (r, recs) = run(a, explicit).await;
+        let (reply, rec) = r.unwrap();
+        assert_eq!(out(&reply), "from the cloud");
+        assert_eq!(rec.attempts[0].locality, Locality::Saas);
+        assert_eq!(rec.attempts[0].rules, vec![("ollama-cloud".to_string(), 1)]);
+        assert_eq!(recs.len(), 1, "a remote hop is audited");
+        // the opt-in alone, with the default policy, is still denied by the policy
+        let s = answering(chat_ok("leaked", "stop")).await;
+        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud").allow_remote_proxied_models();
+        assert!(run(a, Policy::default()).await.0.is_err());
+        assert_eq!(s.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn listed_cloud_proxied_models_are_labelled_saas_not_device() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":[
+                {"name":"llama3.2:3b"},{"name":"kimi-k2.6:cloud"},{"name":"gpt-oss:120b-CLOUD"},{"name":"cloud:7b"}]})))
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data":[{"id":"llama3.2:3b"},{"id":"kimi-k2.6:cloud"}]})),
+            )
+            .mount(&s)
+            .await;
+        for locality in [Locality::Device, Locality::Home] {
+            let a = local_for(&s, locality, "llama3.2:3b");
+            assert_eq!(a.info().locality, locality);
+            assert_eq!(
+                a.list_ollama_models_with_locality().await.unwrap(),
+                vec![
+                    ("llama3.2:3b".to_string(), locality),
+                    ("kimi-k2.6:cloud".to_string(), Locality::Saas),
+                    ("gpt-oss:120b-CLOUD".to_string(), Locality::Saas),
+                    ("cloud:7b".to_string(), locality),
+                ]
+            );
+            assert_eq!(
+                a.list_models_with_locality().await.unwrap(),
+                vec![
+                    ("llama3.2:3b".to_string(), locality),
+                    ("kimi-k2.6:cloud".to_string(), Locality::Saas),
+                ]
+            );
+            let cards = a.discover_models_with_locality("2026-12-02").await.unwrap();
+            assert_eq!(
+                cards
+                    .iter()
+                    .map(|(c, l)| (c.model_id.as_str(), *l))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("llama3.2:3b", locality),
+                    ("kimi-k2.6:cloud", Locality::Saas)
+                ]
+            );
+        }
+    }
+
+    /// A 200 reply of exactly `bytes` bytes: a valid chat answer padded with trailing whitespace (still valid JSON).
+    fn chat_padded_to(bytes: usize) -> String {
+        let body = serde_json::to_string(&chat_ok("fits", "stop")).unwrap();
+        assert!(body.len() <= bytes);
+        format!("{body}{}", " ".repeat(bytes - body.len()))
+    }
+
+    async fn serve_raw(s: &MockServer, route: &str, status: u16, body: String) {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_raw(body.into_bytes(), "application/json"),
+            )
+            .mount(s)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_chat_reply_is_read_up_to_1_mib_and_no_further() {
+        assert_eq!(MAX_RESPONSE_BYTES, 1 << 20);
+        assert_eq!(MAX_RESPONSE_BYTES, MAX_LISTING_BYTES);
+        let s = MockServer::start().await;
+        serve_raw(
+            &s,
+            "/v1/chat/completions",
+            200,
+            chat_padded_to(MAX_RESPONSE_BYTES),
+        )
+        .await;
+        let a = local_for(&s, Locality::Device, "test-model");
+        assert_eq!(
+            out(&a.call(&text("q")).await.unwrap()),
+            "fits",
+            "exactly the cap is read"
+        );
+        // one byte over, announced by Content-Length
+        let s = MockServer::start().await;
+        serve_raw(
+            &s,
+            "/v1/chat/completions",
+            200,
+            chat_padded_to(MAX_RESPONSE_BYTES + 1),
+        )
+        .await;
+        let a = local_for(&s, Locality::Device, "test-model");
+        assert_eq!(
+            a.call(&text("q")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        // a huge one
+        let s = MockServer::start().await;
+        serve_raw(
+            &s,
+            "/v1/chat/completions",
+            200,
+            chat_padded_to(8 * MAX_RESPONSE_BYTES),
+        )
+        .await;
+        let a = local_for(&s, Locality::Device, "test-model");
+        assert_eq!(
+            a.call(&text("q")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    #[tokio::test]
+    async fn an_endless_chunked_chat_or_embedding_reply_without_a_length_is_cut_off_at_the_cap() {
+        let mut c = OpenAiCompatConfig::ollama("m");
+        c.base_url = format!("http://{}", endless_chunked_server());
+        c.embedding_model = Some("e".into());
+        c.timeout = Duration::from_secs(20);
+        let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
+        assert_eq!(
+            a.call(&text("q")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(
+            a.call(&embed_req(&["q"])).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_saas_reply_was_answered_so_it_is_charged_at_the_reserved_worst_case() {
+        let base = format!("http://{}", endless_chunked_server());
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(20),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(
+            ledger.spent(),
+            chat_worst(),
+            "never zero for a reply that came back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_chat_reply_is_invalid_never_an_empty_answer() {
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "truncated",
+                r#"{"choices":[{"message":{"content":"hal"#.into(),
+            ),
+            ("not json", "hello".into()),
+            ("empty body", String::new()),
+            ("empty object", "{}".into()),
+            ("null", "null".into()),
+            ("array", "[]".into()),
+            ("string", r#""an answer""#.into()),
+            ("no choices", r#"{"model":"m","usage":{}}"#.into()),
+            ("choices empty", r#"{"choices":[]}"#.into()),
+            (
+                "choices not array",
+                r#"{"choices":{"message":{"content":"x"}}}"#.into(),
+            ),
+            ("choice not object", r#"{"choices":["x"]}"#.into()),
+            (
+                "no message",
+                r#"{"choices":[{"finish_reason":"stop"}]}"#.into(),
+            ),
+            ("message string", r#"{"choices":[{"message":"x"}]}"#.into()),
+            (
+                "no content",
+                r#"{"choices":[{"message":{"role":"assistant"}}]}"#.into(),
+            ),
+            (
+                "content null",
+                r#"{"choices":[{"message":{"content":null},"finish_reason":"stop"}]}"#.into(),
+            ),
+            (
+                "content number",
+                r#"{"choices":[{"message":{"content":42}}]}"#.into(),
+            ),
+            (
+                "content array",
+                r#"{"choices":[{"message":{"content":["x"]}}]}"#.into(),
+            ),
+            (
+                "content object",
+                r#"{"choices":[{"message":{"content":{"text":"x"}}}]}"#.into(),
+            ),
+            (
+                "content bool",
+                r#"{"choices":[{"message":{"content":true}}]}"#.into(),
+            ),
+            (
+                "finish number",
+                r#"{"choices":[{"message":{"content":"x"},"finish_reason":7}]}"#.into(),
+            ),
+            (
+                "refusal number",
+                r#"{"choices":[{"message":{"content":"x","refusal":5}}]}"#.into(),
+            ),
+            (
+                "tool call no content",
+                r#"{"choices":[{"message":{"content":null},"finish_reason":"tool_calls"}]}"#.into(),
+            ),
+        ];
+        for (what, body) in cases {
+            let s = MockServer::start().await;
+            serve_raw(&s, "/v1/chat/completions", 200, body).await;
+            let a = local_for(&s, Locality::Device, "test-model");
+            let r = a.call(&text("q")).await;
+            assert_eq!(
+                r.as_ref().err(),
+                Some(&ProviderError::InvalidResponse),
+                "{what}: {r:?}"
+            );
+        }
+        // what is well-formed stays an answer: an explicit empty string, and a content filter with no content
+        for (body, finish) in [
+            (
+                r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#,
+                FinishReason::Length,
+            ),
+            (
+                r#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}"#,
+                FinishReason::ContentFilter,
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"x","refusal":null}}]}"#,
+                FinishReason::Stop,
+            ),
+        ] {
+            let s = MockServer::start().await;
+            serve_raw(&s, "/v1/chat/completions", 200, body.into()).await;
+            let a = local_for(&s, Locality::Device, "test-model");
+            assert_eq!(a.call(&text("q")).await.unwrap().finish, finish, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_embedding_reply_is_invalid_never_a_short_vector() {
+        let cases = [
+            ("empty object", "{}"),
+            ("data not array", r#"{"data":{}}"#),
+            ("no embedding", r#"{"data":[{"index":0}]}"#),
+            ("embedding string", r#"{"data":[{"embedding":"1,2"}]}"#),
+            ("a string element", r#"{"data":[{"embedding":[1.0,"2"]}]}"#),
+            ("a null element", r#"{"data":[{"embedding":[1.0,null]}]}"#),
+            ("empty vector", r#"{"data":[{"embedding":[]}]}"#),
+            ("wrong count", r#"{"data":[]}"#),
+            ("truncated", r#"{"data":[{"embedding":[1.0,"#),
+        ];
+        for (what, body) in cases {
+            let s = MockServer::start().await;
+            serve_raw(&s, "/v1/embeddings", 200, body.into()).await;
+            let mut c = cfg(&s);
+            c.embedding_model = Some("e".into());
+            let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+            assert_eq!(
+                a.call(&embed_req(&["q"])).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+        }
+        // an oversized embedding reply, announced
+        let s = MockServer::start().await;
+        let big = format!(
+            r#"{{"data":[{{"embedding":[1.0]}}]}}{}"#,
+            " ".repeat(MAX_RESPONSE_BYTES)
+        );
+        serve_raw(&s, "/v1/embeddings", 200, big).await;
+        let mut c = cfg(&s);
+        c.embedding_model = Some("e".into());
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+        assert_eq!(
+            a.call(&embed_req(&["q"])).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_error_body_is_classified_by_its_status_alone() {
+        let s = MockServer::start().await;
+        serve_raw(
+            &s,
+            "/v1/chat/completions",
+            503,
+            "x".repeat(2 * MAX_RESPONSE_BYTES),
+        )
+        .await;
+        let a = local_for(&s, Locality::Device, "test-model");
+        assert_eq!(
+            a.call(&text("q")).await.unwrap_err(),
+            ProviderError::Overloaded
+        );
     }
 }

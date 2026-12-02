@@ -113,6 +113,40 @@ impl Locality {
     }
 }
 
+/// Is this model id one that a **local** server only proxies to a remote service?
+///
+/// Ollama lists "cloud" models (`kimi-k2.6:cloud`, `gpt-oss:120b-cloud`, `qwen3-coder:480b-cloud`) next to the ones it runs itself. The
+/// server is on loopback, so every address check passes, but the content sent to such a model is forwarded to ollama.com: it leaves the
+/// home. The marker is the **tag** (the part after the last `:`): exactly `cloud`, or ending in `-cloud`, compared case-insensitively
+/// after trimming surrounding whitespace (`" kimi-k2.6:CLOUD "` is one). A model *named* `cloud` (`cloud:7b`) or `cloudy` is not.
+///
+/// An id that carries a control character cannot be read reliably and is treated as remote-proxied (fail closed). An empty id has no
+/// tag and is not (a server asked for no model names none to forward to).
+pub fn is_remote_proxied_model(model_id: &str) -> bool {
+    let id = model_id.trim();
+    if id.chars().any(char::is_control) {
+        return true;
+    }
+    match id.rsplit_once(':') {
+        Some((_, tag)) => {
+            let tag = tag.trim().to_ascii_lowercase();
+            tag == "cloud" || tag.ends_with("-cloud")
+        }
+        None => false,
+    }
+}
+
+/// Where content sent to `model_id` through a provider declared at `declared` really goes. A provider that does not leave the home
+/// (`Device`, `Home`) serving a [remote-proxied](is_remote_proxied_model) model is [`Locality::Saas`]: the address is local, the model
+/// is not. Every other case is the declared locality.
+pub fn effective_locality(declared: Locality, model_id: &str) -> Locality {
+    if !declared.leaves_home() && is_remote_proxied_model(model_id) {
+        Locality::Saas
+    } else {
+        declared
+    }
+}
+
 /// Age band of a subject. `Unknown` (the zero value) counts as a minor.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -599,6 +633,66 @@ mod tests {
     }
     fn allowed(v: &Verdict) -> bool {
         matches!(v, Verdict::Allow { .. })
+    }
+
+    #[test]
+    fn cloud_proxied_model_ids_are_recognised_whatever_their_case_or_padding() {
+        for id in [
+            "kimi-k2.6:cloud",
+            "kimi-k2.6:CLOUD",
+            "kimi-k2.6:Cloud",
+            " kimi-k2.6:cloud ",
+            "\tkimi-k2.6:cloud\n".trim_matches('\n'),
+            "gpt-oss:120b-cloud",
+            "qwen3-coder:480B-CLOUD",
+            "hf.co/org/model:cloud",
+            "kimi-k2.6: cloud",
+            "x:\u{7}local",
+        ] {
+            assert!(is_remote_proxied_model(id), "{id:?}");
+        }
+        for id in [
+            "llama3.2:3b",
+            "cloud:7b",
+            "cloudy",
+            "cloud",
+            "qwen3:8b-cloudless",
+            "my-cloud-model:latest",
+            "",
+        ] {
+            assert!(!is_remote_proxied_model(id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_local_provider_serving_a_cloud_proxied_model_is_saas_and_needs_an_explicit_rule() {
+        for declared in [Locality::Device, Locality::Home] {
+            assert_eq!(
+                effective_locality(declared, "kimi-k2.6:cloud"),
+                Locality::Saas
+            );
+            assert_eq!(effective_locality(declared, "llama3.2:3b"), declared);
+        }
+        assert_eq!(
+            effective_locality(Locality::Saas, "llama3.2:3b"),
+            Locality::Saas
+        );
+        let prov = ProviderInfo {
+            provider_id: "ollama".into(),
+            locality: effective_locality(Locality::Device, "kimi-k2.6:cloud"),
+            kinds: vec![RequestKind::TextGeneration],
+        };
+        let l = lbl(&["notes"], &[alice()]);
+        assert!(!allowed(&decide(&Policy::default(), &l, &prov)));
+        let explicit = Policy {
+            version: 1,
+            rules: vec![Rule::allow(
+                "ollama-cloud",
+                ProviderMatch::Id("ollama".into()),
+                &["notes"],
+            )],
+        };
+        assert!(allowed(&decide(&explicit, &l, &prov)));
     }
 
     #[test]
