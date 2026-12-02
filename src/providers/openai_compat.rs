@@ -13,6 +13,11 @@
 //! none. Errors are classes only, never the upstream body. An OpenAI-style `message.refusal` is a *result* ([`FinishReason::Refusal`]),
 //! and a `content_filter` finish ends the chain too.
 //!
+//! **Silent truncation.** Ollama cuts an over-long prompt to about half its context and answers normally. With
+//! [`OpenAiCompatConfig::context_tokens`] declared the adapter refuses what it can recognise as such; that is a partial guard (it
+//! does not catch code, JSON or CJK between one and two contexts long, nor a cached repeat), and the field's documentation says exactly
+//! what it does and does not catch. Set the server's context explicitly, or use an engine that answers an over-long prompt with an error.
+//!
 //! Not in this slice: streaming, tool calls, images, structured output, capacity probing (`/api/ps`). Tested against wiremock; one
 //! `#[ignore]` test runs against a real local Ollama.
 
@@ -45,7 +50,43 @@ pub struct OpenAiCompatConfig {
     /// Credential NAME, if the server needs a bearer token (a local server usually does not).
     pub credential_name: Option<String>,
     pub default_max_tokens: u32,
+    /// The limit on the whole request, reply included. For a remote provider, a timeout after the request was sent is charged at the
+    /// reserved worst case.
     pub timeout: Duration,
+    /// The context, in tokens per request, that the server was started with, if known. `None` (or 0) turns the guards below off.
+    ///
+    /// Servers such as Ollama cut an over-long prompt to about half the context and answer normally, reporting the CUT length as the
+    /// prompt size (2,050 for a 4,096 context; seen with Ollama 0.35.1 and 0.40.13 on Linux, Windows and macOS). The adapter cannot see
+    /// the cut, so when this is set it applies three checks and answers `ContextOverflow` to what they catch:
+    ///
+    /// 1. **Before sending**: a prompt of more than 8 bytes per context token (over `8 * context_tokens` bytes) is refused unsent.
+    /// 2. **On the reply**: the reported prompt length is within 16 tokens of half the context, is at least 256, and the prompt is longer
+    ///    than 8 bytes per *reported* token (`looks_cut_to_half`). Any spend has already been settled by then: the call was made
+    ///    and paid for, and the answer is dropped.
+    /// 3. **On the reply**: the reported prompt and completion lengths together exceed the context by more than 16 tokens. The server
+    ///    cannot hold that many, so it shifted its window during generation and discarded the start of the prompt.
+    ///
+    /// **This is a partial guard, not a proof.** What it cannot catch:
+    /// - A cut prompt that is not very long in bytes. Check 2 compares bytes with the CUT token count, so it needs more than
+    ///   `4 * context_tokens` bytes (16.4 KB for 4,096); a prompt between 1x and 2x the context in tokens is caught only if it is
+    ///   English-like prose. Code and JSON (about 3 bytes per token, cut from 12 KB) and Chinese, Japanese or Korean text (about 2 to 3
+    ///   bytes per token, cut from 8 KB) are answered unflagged up to roughly 1.3x to 2x the context. These cannot be told from an honest
+    ///   prompt of about half the context: the same reported length, a similar byte count.
+    /// - A reply that omits `usage.prompt_tokens`, or reports a count that is not the prompt's (a server that caches the prompt prefix
+    ///   reports only the part it processed, so a repeat of the same over-long prompt can show 0): check 2 never refuses on missing
+    ///   data, only check 1 applies.
+    /// - A declared context that is not the one the server runs with. If it is smaller, honest replies can be refused.
+    ///
+    /// The robust remedy is on the server: set its context explicitly and large enough (for Ollama, `num_ctx` or `OLLAMA_CONTEXT_LENGTH`),
+    /// or use an engine that answers an over-long prompt with an error (the llama.cpp server returns HTTP 400, which this adapter maps to
+    /// `ContextOverflow` without any of the above).
+    ///
+    /// **API note:** adding this public field breaks code that builds `OpenAiCompatConfig` with a struct literal. Start from
+    /// `OpenAiCompatConfig::ollama(..)` and assign the fields you need. Setting it also means `call` can return `ContextOverflow` for a
+    /// reply that used to be returned as an answer.
+    pub context_tokens: Option<u32>,
+    /// The limit on making the connection. A host that does not answer within it is a request that was never sent: released, not charged.
+    pub connect_timeout: Duration,
 }
 
 impl OpenAiCompatConfig {
@@ -60,6 +101,8 @@ impl OpenAiCompatConfig {
             credential_name: None,
             default_max_tokens: 1024,
             timeout: Duration::from_secs(300),
+            context_tokens: None,
+            connect_timeout: super::DEFAULT_CONNECT_TIMEOUT,
         }
     }
 }
@@ -82,6 +125,12 @@ impl fmt::Debug for OpenAiCompatAdapter {
     }
 }
 
+/// Why a POST failed, and whether the vendor may nevertheless have billed it.
+struct PostFailure {
+    err: ProviderError,
+    maybe_billed: bool,
+}
+
 fn host_of(url: &str) -> Option<String> {
     let rest = url.split("://").nth(1)?;
     let authority = rest.split('/').next()?;
@@ -93,6 +142,56 @@ fn host_of(url: &str) -> Option<String> {
         authority.split(':').next()?
     };
     (!host.is_empty()).then(|| host.to_string())
+}
+
+/// More bytes per token than any ordinary text has (English prose is about 4, code about 3, CJK 2 to 3). A prompt with fewer bytes than
+/// `tokens * this` could honestly have been that many tokens; one with more could not have been that short. Not a proof: long runs of
+/// padding or whitespace tokenise to few tokens and can exceed it.
+const MAX_PLAUSIBLE_BYTES_PER_TOKEN: u64 = 8;
+/// How far from `context / 2` a reported prompt length may be and still look like a cut (Ollama reports `context / 2 + 2`).
+const CUT_WINDOW_TOKENS: u64 = 16;
+/// Below this a reported length is too common in honest prompts to mean anything.
+const MIN_CUT_TOKENS: u64 = 256;
+/// Tokens the reported prompt and completion may exceed the context by before a window shift is concluded (the last sampled token is
+/// not fed back, so the sum can honestly reach `context + 1`).
+const SHIFT_SLACK_TOKENS: u64 = 16;
+
+/// True if the prompt is so long in bytes that it cannot have fit the context, whatever it is made of: more than
+/// [`MAX_PLAUSIBLE_BYTES_PER_TOKEN`] bytes for every token of the context. Decided before anything is sent, so it needs nothing from the
+/// reply (it also catches a repeat of a prompt the server has cached, which reports a short count). For 4,096 that is over 32 KB, about
+/// twice the context in English prose and more for code or CJK, so most prompts that are cut are **not** caught by it.
+fn exceeds_any_honest_context(prompt_bytes: u64, context_tokens: u32) -> bool {
+    prompt_bytes > u64::from(context_tokens) * MAX_PLAUSIBLE_BYTES_PER_TOKEN
+}
+
+/// True if a reported prompt length is the signature of a prompt silently cut to about half the context: Ollama's llama.cpp runner runs
+/// with context shift on, keeps roughly `ctx / 2` tokens (2,050 for 4,096) and answers normally. Seen on Linux, Windows and macOS with
+/// Ollama 0.35.1 and 0.40.13. Three conditions must all hold, so an honest prompt is not refused just because its length happens to be
+/// near half the context: the reported length is at least 256, it is within 16 tokens of `ctx / 2`, **and** the prompt that was sent is
+/// too long, in bytes, to have honestly been that short (more than 8 bytes per reported token).
+///
+/// The last condition is against the CUT count, not the original one, so it needs more than `4 * ctx` bytes: a cut prompt shorter than
+/// that (code, JSON or CJK between one and two contexts long) is **not** recognised, because it looks like an honest prompt of about half
+/// the context. A false refusal throws away a reply that was already paid for, so the guard prefers to miss.
+fn looks_cut_to_half(prompt_tokens: u64, context_tokens: u32, prompt_bytes: u64) -> bool {
+    let half = u64::from(context_tokens) / 2;
+    prompt_tokens >= MIN_CUT_TOKENS
+        && prompt_tokens.abs_diff(half) <= CUT_WINDOW_TOKENS
+        && prompt_bytes / MAX_PLAUSIBLE_BYTES_PER_TOKEN > prompt_tokens
+}
+
+/// True if the reported prompt and completion lengths cannot both have fit the context: the server shifted its window mid-generation and
+/// dropped the start of the prompt (a prompt that fits, with a completion that does not). Exact when the declared context is the real
+/// one; says nothing if either count is missing.
+fn shifted_during_generation(
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    context_tokens: u32,
+) -> bool {
+    match (prompt_tokens, completion_tokens) {
+        (Some(p), Some(c)) => p.saturating_add(c) > u64::from(context_tokens) + SHIFT_SLACK_TOKENS,
+        _ => false,
+    }
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -115,13 +214,33 @@ fn is_private(host: &str) -> bool {
 }
 
 impl OpenAiCompatAdapter {
-    /// Build the adapter. **Fails closed** on a locality that does not match the address, a SaaS provider without a budget, and a credential
-    /// that cannot be loaded.
+    /// Build the adapter. **Fails closed** on a locality that does not match the address, a SaaS (or unspecified) provider without a budget,
+    /// a provider that leaves the home whose prices cannot cap every kind of request it offers (text needs an input and an output rate;
+    /// embeddings, when configured, need the input rate), and a credential that cannot be loaded.
     pub fn new(
         cfg: OpenAiCompatConfig,
         creds: Option<Arc<dyn CredentialSource>>,
         budget: Option<Budget>,
     ) -> Result<Self, ConfigError> {
+        Self::build(cfg, creds, budget, |b| b)
+    }
+
+    /// `new`, with a hook on the HTTP client builder (tests use it to keep a proxy in the environment out of the way).
+    fn build(
+        cfg: OpenAiCompatConfig,
+        creds: Option<Arc<dyn CredentialSource>>,
+        budget: Option<Budget>,
+        tweak: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Self, ConfigError> {
+        let mut kinds = vec![RequestKind::TextGeneration];
+        if cfg.embedding_model.is_some() {
+            kinds.push(RequestKind::Embedding);
+        }
+        if let Some(b) = &budget {
+            if cfg.locality.leaves_home() {
+                b.validate(&kinds)?;
+            }
+        }
         let host = host_of(&cfg.base_url).ok_or(ConfigError::BadUrl)?;
         match cfg.locality {
             Locality::Device if !is_loopback(&host) => {
@@ -145,12 +264,7 @@ impl OpenAiCompatAdapter {
             c.get(name)
                 .map_err(|_| ConfigError::CredentialUnavailable)?;
         }
-        let mut kinds = vec![RequestKind::TextGeneration];
-        if cfg.embedding_model.is_some() {
-            kinds.push(RequestKind::Embedding);
-        }
-        let http = reqwest::Client::builder()
-            .timeout(cfg.timeout)
+        let http = tweak(super::http_builder(cfg.timeout, cfg.connect_timeout))
             .build()
             .map_err(|_| ConfigError::HttpClient)?;
         Ok(Self {
@@ -234,24 +348,38 @@ impl OpenAiCompatAdapter {
         self.discover_models("").await.is_ok()
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<(u64, Value, u64), ProviderError> {
-        let bytes = serde_json::to_vec(body).map_err(|_| ProviderError::Other)?;
+    /// POST and parse. On failure the error says whether the request may have reached the vendor (`maybe_billed`): a connection that was
+    /// never made, or a refusal to even build the request, cannot have been.
+    async fn post(&self, path: &str, body: &Value) -> Result<(u64, Value, u64), PostFailure> {
+        let not_sent = |err| PostFailure {
+            err,
+            maybe_billed: false,
+        };
+        let bytes = serde_json::to_vec(body).map_err(|_| not_sent(ProviderError::Other))?;
         let sent = bytes.len() as u64;
         let mut rb = self
             .http
             .post(self.url(path))
             .header("content-type", "application/json")
             .body(bytes);
-        if let Some(k) = self.auth()? {
+        if let Some(k) = self.auth().map_err(not_sent)? {
             rb = rb.bearer_auth(k);
         }
-        let resp = rb.send().await.map_err(|e| self.transport(e))?;
+        let transport_failure = |e: reqwest::Error| PostFailure {
+            maybe_billed: super::may_have_been_billed(&e),
+            err: self.transport(e),
+        };
+        let resp = rb.send().await.map_err(transport_failure)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = resp.text().await.map_err(|e| self.transport(e))?;
+        let text = resp.text().await.map_err(transport_failure)?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status != 200 {
-            return Err(classify(status, retry, &parsed));
+            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished
+            return Err(PostFailure {
+                err: classify(status, retry, &parsed),
+                maybe_billed: super::status_may_have_been_billed(status),
+            });
         }
         Ok((sent, parsed, text.len() as u64))
     }
@@ -265,6 +393,13 @@ impl OpenAiCompatAdapter {
         } else {
             p.max_tokens
         };
+        // A prompt that cannot fit is refused before anything is reserved or sent.
+        let context = self.cfg.context_tokens.filter(|c| *c > 0);
+        if let Some(ctx) = context {
+            if exceeds_any_honest_context(p.prompt.len() as u64, ctx) {
+                return Err(ProviderError::ContextOverflow);
+            }
+        }
         let reservation = match &self.budget {
             Some(b) => Some(
                 b.ledger.reserve(
@@ -283,11 +418,15 @@ impl OpenAiCompatAdapter {
         });
         let (sent, resp, received) = match self.post("/v1/chat/completions", &body).await {
             Ok(r) => r,
-            Err(e) => {
+            Err(f) => {
                 if let (Some(b), Some(r)) = (&self.budget, reservation) {
-                    b.ledger.release(r);
+                    if f.maybe_billed {
+                        b.ledger.settle_reserved(r);
+                    } else {
+                        b.ledger.release(r);
+                    }
                 }
-                return Err(e);
+                return Err(f.err);
             }
         };
         let usage = Usage {
@@ -296,7 +435,25 @@ impl OpenAiCompatAdapter {
             ..Usage::default()
         };
         if let (Some(b), Some(r)) = (&self.budget, reservation) {
-            b.ledger.settle(r, b.pricing.cost(&usage));
+            if resp["usage"]["prompt_tokens"].is_u64()
+                && resp["usage"]["completion_tokens"].is_u64()
+            {
+                b.ledger.settle(r, b.pricing.cost(&usage));
+            } else {
+                // no usage in a billed reply: charge the worst case, never zero
+                b.ledger.settle_reserved(r);
+            }
+        }
+        // A server that cuts an over-long prompt and answers anyway (Ollama) reports the CUT length, and one that shifts its window
+        // while generating reports counts that do not fit. Refuse, after any spend is settled above. Missing counts never refuse.
+        if let Some(ctx) = context {
+            let prompt_tokens = resp["usage"]["prompt_tokens"].as_u64();
+            let completion_tokens = resp["usage"]["completion_tokens"].as_u64();
+            if prompt_tokens.is_some_and(|t| looks_cut_to_half(t, ctx, p.prompt.len() as u64))
+                || shifted_during_generation(prompt_tokens, completion_tokens, ctx)
+            {
+                return Err(ProviderError::ContextOverflow);
+            }
         }
         let choice = &resp["choices"][0];
         let message = &choice["message"];
@@ -348,12 +505,43 @@ impl OpenAiCompatAdapter {
             .embedding_model
             .as_deref()
             .ok_or(ProviderError::Other)?;
-        let (sent, resp, received) = self
+        // a remote embedding call is paid for like a chat call: reserve first, refuse before sending if it does not fit
+        let reservation = match &self.budget {
+            Some(b) => Some(b.ledger.reserve(b.embedding_worst_case(&p.inputs))?),
+            None => None,
+        };
+        let posted = self
             .post(
                 "/v1/embeddings",
                 &json!({"model": model, "input": p.inputs}),
             )
-            .await?;
+            .await;
+        let (sent, resp, received) = match posted {
+            Ok(r) => r,
+            Err(f) => {
+                if let (Some(b), Some(r)) = (&self.budget, reservation) {
+                    if f.maybe_billed {
+                        b.ledger.settle_reserved(r);
+                    } else {
+                        b.ledger.release(r);
+                    }
+                }
+                return Err(f.err);
+            }
+        };
+        // settle from the reply's usage when it has one, else at the reserved estimate
+        if let (Some(b), Some(r)) = (&self.budget, reservation) {
+            match resp["usage"]["prompt_tokens"].as_u64() {
+                Some(t) => b.ledger.settle(
+                    r,
+                    b.pricing.cost(&Usage {
+                        input_tokens: t,
+                        ..Usage::default()
+                    }),
+                ),
+                None => b.ledger.settle_reserved(r),
+            }
+        }
         let mut vectors: Vec<Vec<f32>> = resp["data"]
             .as_array()
             .map(|a| {
@@ -499,6 +687,389 @@ mod tests {
         match &r.output {
             Output::Text(t) => t.completion.clone(),
             o => panic!("{o:?}"),
+        }
+    }
+
+    fn chat_reporting(prompt_tokens: u64) -> Value {
+        chat_reporting_both(prompt_tokens, 3)
+    }
+    fn chat_reporting_both(prompt_tokens: u64, completion_tokens: u64) -> Value {
+        json!({"id":"c1","model":"test-model:served","choices":[{"index":0,"message":{"role":"assistant","content":"an answer"},"finish_reason":"stop"}],
+               "usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens}})
+    }
+
+    /// English-like prose of about `bytes` bytes (about 4 to 5 bytes per token).
+    fn prose(bytes: usize) -> String {
+        let sentence = "The household notes were filed under their own heading. ";
+        sentence
+            .repeat(bytes / sentence.len() + 1)
+            .chars()
+            .take(bytes)
+            .collect()
+    }
+    /// A JSON document of `bytes` bytes: about 3 bytes per token.
+    fn json_doc(bytes: usize) -> String {
+        let row = r#"{"id":1234,"kind":"entry","tags":["a","b"],"ok":true},"#;
+        format!("[{}]", row.repeat(bytes / row.len() + 1))
+            .chars()
+            .take(bytes)
+            .collect()
+    }
+    /// Chinese text of `chars` characters: 3 bytes each in UTF-8, about 2 to 3 bytes per token.
+    fn cjk(chars: usize) -> String {
+        "家庭记录按各自的标题归档。"
+            .chars()
+            .cycle()
+            .take(chars)
+            .collect()
+    }
+
+    /// An adapter against `s` declaring `ctx`, and what it answered to `prompt`.
+    async fn answer(
+        s: &MockServer,
+        ctx: Option<u32>,
+        prompt: &str,
+    ) -> Result<ProviderReply, ProviderError> {
+        let mut c = cfg(s);
+        c.context_tokens = ctx;
+        // `no_proxy`: a proxy in the environment must not stand between the test and its loopback mock
+        OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy())
+            .unwrap()
+            .call(&text(prompt))
+            .await
+    }
+    async fn answering(reply: Value) -> MockServer {
+        let s = MockServer::start().await;
+        serve(&s, 200, reply).await;
+        s
+    }
+
+    #[test]
+    fn the_fixtures_have_the_byte_lengths_the_tests_say_they_have() {
+        for n in [1usize, 12_000, 16_400, 32_769, 184_000] {
+            assert_eq!(prose(n).len(), n);
+            assert_eq!(json_doc(n).len(), n);
+        }
+        assert_eq!(cjk(5000).len(), 15_000);
+    }
+
+    // ---- the decisions, as plain functions ----
+
+    #[test]
+    fn the_window_around_half_the_context_is_exactly_16_tokens_wide_at_every_context_size() {
+        let huge = 100_000_000;
+        for ctx in [1024u32, 2048, 4096, 4097, 8192, 32_768, 131_072] {
+            let half = u64::from(ctx) / 2;
+            for off in 0..=16u64 {
+                assert!(
+                    looks_cut_to_half(half + off, ctx, huge),
+                    "ctx {ctx}: half + {off}"
+                );
+                assert!(
+                    looks_cut_to_half(half - off, ctx, huge),
+                    "ctx {ctx}: half - {off}"
+                );
+            }
+            assert!(!looks_cut_to_half(half + 17, ctx, huge), "ctx {ctx}: +17");
+            assert!(!looks_cut_to_half(half - 17, ctx, huge), "ctx {ctx}: -17");
+        }
+    }
+
+    #[test]
+    fn a_reported_length_under_256_is_never_a_cut() {
+        // the floor binds only where the window reaches below it: contexts of about 512 and under
+        for (ctx, reported, want) in [
+            (510u32, 255u64, false), // in the window, under the floor
+            (510, 256, true),
+            (500, 250, false),
+            (500, 256, true),
+            (512, 256, true),
+            (256, 128, false),
+            (64, 32, false),
+        ] {
+            assert_eq!(
+                looks_cut_to_half(reported, ctx, 1_000_000),
+                want,
+                "ctx {ctx}, reported {reported}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_prompt_must_be_longer_than_8_bytes_per_reported_token() {
+        // 2,050 reported: 16,400 bytes is the most an honest 2,050-token prompt can have at 8 per token
+        assert!(!looks_cut_to_half(2050, 4096, 16_400));
+        assert!(!looks_cut_to_half(2050, 4096, 16_407));
+        assert!(looks_cut_to_half(2050, 4096, 16_408));
+        assert!(!looks_cut_to_half(2050, 4096, 0));
+    }
+
+    #[test]
+    fn a_prompt_of_over_8_bytes_per_context_token_is_over_the_context() {
+        assert!(!exceeds_any_honest_context(32_768, 4096));
+        assert!(exceeds_any_honest_context(32_769, 4096));
+        assert!(!exceeds_any_honest_context(0, 4096));
+        assert!(exceeds_any_honest_context(17, 2));
+    }
+
+    #[test]
+    fn counts_that_cannot_both_fit_the_context_mean_the_window_shifted() {
+        assert!(!shifted_during_generation(Some(3000), Some(1096), 4096));
+        assert!(!shifted_during_generation(Some(3000), Some(1112), 4096)); // exactly 16 over
+        assert!(shifted_during_generation(Some(3000), Some(1113), 4096));
+        assert!(!shifted_during_generation(None, Some(9999), 4096));
+        assert!(!shifted_during_generation(Some(9999), None, 4096));
+        assert!(!shifted_during_generation(None, None, 4096));
+        assert!(shifted_during_generation(
+            Some(u64::MAX),
+            Some(u64::MAX),
+            4096
+        ));
+    }
+
+    // ---- the guard against a prompt cut to half the context ----
+
+    /// An honest prompt whose real length happens to be about half the context must still be answered: it is short in bytes, so it could
+    /// honestly have been that many tokens.
+    #[tokio::test]
+    async fn an_honest_prompt_that_is_about_half_the_context_is_an_answer() {
+        let s = answering(chat_reporting(2050)).await;
+        let honest = "word ".repeat(1600); // 8,000 bytes: could well be 2,050 tokens
+        let r = answer(&s, Some(4096), &honest)
+            .await
+            .expect("an honest prompt was refused");
+        assert_eq!(out(&r), "an answer");
+        // even a dense one: 16,400 bytes is 8 bytes for every one of 2,050 tokens
+        assert!(answer(&s, Some(4096), &prose(16_400)).await.is_ok());
+    }
+
+    /// Ollama keeps about half the context of an over-long prompt, answers normally (finish "stop") and reports the CUT prompt length:
+    /// 2,050 for a 4,096 context, on every platform and version tried (2026-11-21). The locked rule is that overflow is a hard error.
+    #[tokio::test]
+    async fn a_prose_prompt_cut_to_about_half_the_declared_context_is_an_overflow_not_an_answer() {
+        // 20 KB of prose is about 4,400 tokens, over a 4,096 context
+        for reported in [2032u64, 2040, 2048, 2050, 2060, 2064] {
+            let s = answering(chat_reporting(reported)).await;
+            let got = answer(&s, Some(4096), &prose(20_000)).await;
+            assert!(
+                matches!(got, Err(ProviderError::ContextOverflow)),
+                "{reported} prompt tokens against a 4096 context must be refused, got {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_prompt_reporting_a_length_just_outside_the_window_is_an_answer() {
+        for reported in [2031u64, 2065, 255, 4096] {
+            let s = answering(chat_reporting(reported)).await;
+            assert!(
+                answer(&s, Some(4096), &prose(20_000)).await.is_ok(),
+                "{reported}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guard_follows_the_declared_context_size() {
+        // (context, the cut length Ollama reports, a prompt of about 1.4 contexts of prose)
+        for (ctx, cut, bytes) in [
+            (2048u32, 1026u64, 11_500usize),
+            (4096, 2050, 23_000),
+            (8192, 4098, 46_000),
+            (32_768, 16_386, 184_000),
+        ] {
+            let s = answering(chat_reporting(cut)).await;
+            let got = answer(&s, Some(ctx), &prose(bytes)).await;
+            assert!(
+                matches!(got, Err(ProviderError::ContextOverflow)),
+                "ctx {ctx}: {got:?}"
+            );
+            // the same report against a different declared context is not a cut
+            assert!(answer(&s, Some(ctx * 2 + 4096), &prose(bytes))
+                .await
+                .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_prompt_lengths_are_answers_even_with_a_declared_context() {
+        for reported in [7u64, 300, 511, 1500, 1900, 2100, 2500, 3900, 4096] {
+            let s = answering(chat_reporting(reported)).await;
+            let r = answer(&s, Some(4096), "hi")
+                .await
+                .unwrap_or_else(|e| panic!("{reported} tokens was refused: {e:?}"));
+            assert_eq!(out(&r), "an answer");
+        }
+    }
+
+    /// The limit, stated as tests: a cut prompt that is not very long in bytes looks exactly like an honest prompt of about half the context,
+    /// so it is answered. Code and JSON (about 3 bytes per token) and CJK (about 2 to 3) between one and two contexts long fall here.
+    /// If someone makes the guard catch these, they must show an honest prompt is still answered: both are the same `(2050, bytes)`.
+    #[tokio::test]
+    async fn known_miss_dense_prompts_cut_to_half_are_not_recognised() {
+        let s = answering(chat_reporting(2050)).await;
+        // JSON of 12,000 bytes is about 4,000 tokens: right at the context, and cut
+        assert!(answer(&s, Some(4096), &json_doc(12_000)).await.is_ok());
+        // 16,000 bytes of JSON is about 5,300 tokens (1.3x the context), cut to 2,050, still under the 16.4 KB line
+        assert!(answer(&s, Some(4096), &json_doc(16_000)).await.is_ok());
+        // 5,000 Chinese characters: 15,000 bytes, about 5,000 to 7,500 tokens
+        assert!(answer(&s, Some(4096), &cjk(5000)).await.is_ok());
+        // an honest 2,050-token prompt of the same shape is, of course, an answer too
+        assert!(answer(&s, Some(4096), &json_doc(6_000)).await.is_ok());
+    }
+
+    /// The same kinds of prompt are caught once they are long enough in bytes to be too long for 2,050 tokens at 8 bytes per token.
+    #[tokio::test]
+    async fn dense_prompts_far_over_the_context_are_refused() {
+        let s = answering(chat_reporting(2050)).await;
+        for (what, prompt) in [
+            ("json 24 KB (about 8,000 tokens)", json_doc(24_000)),
+            ("cjk 7,000 characters (21 KB)", cjk(7000)),
+        ] {
+            let got = answer(&s, Some(4096), &prompt).await;
+            assert!(
+                matches!(got, Err(ProviderError::ContextOverflow)),
+                "{what}: {got:?}"
+            );
+        }
+    }
+
+    /// With no declared context nothing can be told, so nothing is refused, however long the prompt.
+    #[tokio::test]
+    async fn without_a_declared_context_a_cut_prompt_cannot_be_told_from_a_short_one() {
+        let s = answering(chat_reporting(2050)).await;
+        assert!(answer(&s, None, &prose(20_000)).await.is_ok());
+        assert!(answer(&s, None, &prose(100_000)).await.is_ok());
+        // a declared context of 0 is "not declared", not "everything overflows"
+        assert!(answer(&s, Some(0), &prose(20_000)).await.is_ok());
+    }
+
+    // ---- before sending ----
+
+    #[tokio::test]
+    async fn a_prompt_over_8_bytes_per_context_token_is_refused_before_it_is_sent() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_reporting(7)))
+            .expect(0)
+            .mount(&s)
+            .await;
+        let got = answer(&s, Some(4096), &prose(8 * 4096 + 1)).await;
+        assert!(
+            matches!(got, Err(ProviderError::ContextOverflow)),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_of_exactly_8_bytes_per_context_token_is_sent() {
+        let s = answering(chat_reporting(7)).await;
+        assert!(answer(&s, Some(4096), &prose(8 * 4096)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_sending_reserves_and_charges_nothing() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_reporting(7)))
+            .expect(0)
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_ctx(&s, &ledger, Some(4096)).unwrap();
+        assert_eq!(
+            a.call(&text(&prose(40_000))).await.unwrap_err(),
+            ProviderError::ContextOverflow
+        );
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+    }
+
+    // ---- what the reply does not say ----
+
+    /// A server that caches the prompt prefix may report a short count, or none, for a repeat of the same over-long prompt: the window
+    /// check has nothing to go on and must not refuse on missing data. Only the bytes can still refuse.
+    #[tokio::test]
+    async fn a_reply_with_a_missing_or_zero_prompt_count_is_never_refused_by_the_window_check() {
+        let replies = [
+            chat_reporting(0),
+            json!({"model":"m","choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}),
+            json!({"model":"m","choices":[{"message":{"content":"x"},"finish_reason":"stop"}],"usage":{"completion_tokens":3}}),
+            json!({"model":"m","choices":[{"message":{"content":"x"},"finish_reason":"stop"}],"usage":{"prompt_tokens":null,"completion_tokens":3}}),
+        ];
+        for reply in replies {
+            let s = answering(reply.clone()).await;
+            // 20 KB: over the context, under the pre-flight line, so it is sent and what comes back is all there is to go on
+            assert!(
+                answer(&s, Some(4096), &prose(20_000)).await.is_ok(),
+                "{reply}"
+            );
+            // 40 KB: refused on its length alone, whatever a reply might say
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reply.clone()))
+                .expect(0)
+                .mount(&s)
+                .await;
+            assert!(matches!(
+                answer(&s, Some(4096), &prose(40_000)).await,
+                Err(ProviderError::ContextOverflow)
+            ));
+        }
+    }
+
+    // ---- the window shifts while generating ----
+
+    #[tokio::test]
+    async fn a_prompt_that_fits_but_a_completion_that_does_not_is_an_overflow() {
+        // 3,000 + 1,200 = 4,200 against 4,096: the server must have dropped the start of the prompt
+        let s = answering(chat_reporting_both(3000, 1200)).await;
+        let got = answer(&s, Some(4096), "a short prompt").await;
+        assert!(
+            matches!(got, Err(ProviderError::ContextOverflow)),
+            "{got:?}"
+        );
+        // right up to the context (and the slack of the last sampled token) is an answer
+        for completion in [96u64, 1096, 1112] {
+            let s = answering(chat_reporting_both(3000, completion)).await;
+            assert!(
+                answer(&s, Some(4096), "a short prompt").await.is_ok(),
+                "{completion}"
+            );
+        }
+        // with no declared context it is not looked at
+        let s = answering(chat_reporting_both(3000, 1200)).await;
+        assert!(answer(&s, None, "a short prompt").await.is_ok());
+    }
+
+    // ---- the money is already spent ----
+
+    #[tokio::test]
+    async fn a_refused_reply_has_already_been_paid_for_and_the_spend_is_settled() {
+        let replies = [
+            ("cut to half", chat_reporting(2050), prose(20_000)),
+            (
+                "window shifted",
+                chat_reporting_both(3000, 1200),
+                "hi".to_string(),
+            ),
+        ];
+        for (what, reply, prompt) in replies {
+            let s = answering(reply.clone()).await;
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = saas_ctx(&s, &ledger, Some(4096)).unwrap();
+            assert_eq!(
+                a.call(&text(&prompt)).await.unwrap_err(),
+                ProviderError::ContextOverflow,
+                "{what}"
+            );
+            let usage = Usage {
+                input_tokens: reply["usage"]["prompt_tokens"].as_u64().unwrap(),
+                output_tokens: reply["usage"]["completion_tokens"].as_u64().unwrap(),
+                ..Usage::default()
+            };
+            assert!(PAID.cost(&usage) > 0);
+            assert_eq!(ledger.spent(), PAID.cost(&usage), "{what}");
+            assert_eq!(ledger.available(), 10_000_000 - ledger.spent(), "{what}");
         }
     }
 
@@ -704,7 +1275,11 @@ mod tests {
         let b = || {
             Some(Budget {
                 ledger: Arc::new(Ledger::new(1_000_000)),
-                pricing: Pricing::default(),
+                pricing: Pricing {
+                    input_micro_per_mtok: 1_000_000,
+                    output_micro_per_mtok: 2_000_000,
+                    ..Pricing::default()
+                },
             })
         };
         assert_eq!(
@@ -891,6 +1466,69 @@ mod tests {
         assert!(a.health().await);
     }
 
+    /// Against a REAL local Ollama started with a 4,096-token context (its default). Prose of 6 bytes per context token is about 1.3
+    /// contexts: Ollama cuts it to about half and answers normally, and the reply check must refuse it. A short prompt must still be
+    /// answered; a prompt of over 8 bytes per context token is refused before it is sent. Dense prompts of the same token length (JSON) are
+    /// only printed, not asserted: they are the documented miss.
+    /// `AI_KIT_OLLAMA_MODEL` (default `qwen2.5:7b`) must be installed; `AI_KIT_OLLAMA_CTX` is the context the server runs with (default 4096).
+    #[tokio::test]
+    #[ignore = "needs a running Ollama with the model installed"]
+    async fn a_real_ollama_cut_prompt_is_refused_when_the_context_is_declared() {
+        let model = std::env::var("AI_KIT_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
+        let url =
+            std::env::var("AI_KIT_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+        let ctx: u32 = std::env::var("AI_KIT_OLLAMA_CTX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+        let mut c = OpenAiCompatConfig::ollama(&model);
+        c.base_url = url;
+        c.context_tokens = Some(ctx);
+        let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
+        assert!(a.health().await, "Ollama is not answering");
+        let r = a
+            .call(&text("Reply with exactly the single word: pong"))
+            .await
+            .unwrap();
+        println!("short prompt answered: {:?}", out(&r));
+
+        let ctx_bytes = ctx as usize;
+        // over 4 bytes per context token (so the reply check can see it) and under 8 (so it is sent): about 1.3 contexts of prose
+        let long = prose(ctx_bytes * 6);
+        let got = a.call(&text(&long)).await;
+        println!(
+            "prose, {} bytes: {:?}",
+            long.len(),
+            got.as_ref().map(|r| match &r.output {
+                Output::Text(t) => t.prompt_tokens,
+                _ => 0,
+            })
+        );
+        assert!(
+            matches!(got, Err(ProviderError::ContextOverflow)),
+            "a cut prompt must be refused, not answered"
+        );
+
+        // over 8 bytes per context token: refused without being sent
+        let huge = prose(ctx_bytes * 9);
+        assert!(matches!(
+            a.call(&text(&huge)).await,
+            Err(ProviderError::ContextOverflow)
+        ));
+
+        // the documented miss: dense text about 1.3 contexts long is cut and answered
+        let dense = json_doc(ctx_bytes * 4);
+        let got = a.call(&text(&dense)).await;
+        println!(
+            "json, {} bytes (not asserted; expected to be answered): {:?}",
+            dense.len(),
+            got.as_ref().map(|r| match &r.output {
+                Output::Text(t) => t.prompt_tokens,
+                _ => 0,
+            })
+        );
+    }
+
     /// Against a REAL local Ollama. `AI_KIT_OLLAMA_MODEL` (default `qwen2.5:7b`) must be installed.
     #[tokio::test]
     #[ignore = "needs a running Ollama with the model installed"]
@@ -998,6 +1636,529 @@ mod tests {
         assert!(
             sink.0.lock().unwrap().is_empty(),
             "a purely local answer needs no egress audit record"
+        );
+    }
+
+    // ---- the ledger fails closed ----
+
+    const PAID: Pricing = Pricing {
+        input_micro_per_mtok: 1_000_000,
+        output_micro_per_mtok: 2_000_000,
+        cache_read_micro_per_mtok: 0,
+        cache_write_micro_per_mtok: 0,
+    };
+
+    fn saas(
+        s: &MockServer,
+        ledger: &Arc<Ledger>,
+        pricing: Pricing,
+        timeout: Duration,
+    ) -> Result<OpenAiCompatAdapter, ConfigError> {
+        saas_with(s, ledger, pricing, timeout, None)
+    }
+    /// A paid adapter that declares its context.
+    fn saas_ctx(
+        s: &MockServer,
+        ledger: &Arc<Ledger>,
+        ctx: Option<u32>,
+    ) -> Result<OpenAiCompatAdapter, ConfigError> {
+        saas_with(s, ledger, PAID, Duration::from_secs(5), ctx)
+    }
+    fn saas_with(
+        s: &MockServer,
+        ledger: &Arc<Ledger>,
+        pricing: Pricing,
+        timeout: Duration,
+        ctx: Option<u32>,
+    ) -> Result<OpenAiCompatAdapter, ConfigError> {
+        let mut c = cfg(s);
+        c.context_tokens = ctx;
+        c.locality = Locality::Saas;
+        c.credential_name = Some("key".into());
+        c.embedding_model = Some("embed-model".into());
+        c.timeout = timeout;
+        OpenAiCompatAdapter::build(
+            c,
+            Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
+            Some(Budget {
+                ledger: ledger.clone(),
+                pricing,
+            }),
+            |b| b.no_proxy(), // a proxy in the environment must not decide these tests
+        )
+    }
+    fn embed_req(inputs: &[&str]) -> Request {
+        Request::Embedding(EmbeddingParams {
+            model_id: "x".into(),
+            inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
+            normalize: false,
+            session_id: None,
+            request_id: None,
+        })
+    }
+    fn chat_worst() -> u64 {
+        PAID.worst_case("hi".len() as u64 / 3 + 1, 50)
+    }
+
+    #[tokio::test]
+    async fn saas_embeddings_are_reserved_and_refused_before_anything_is_sent_when_they_do_not_fit()
+    {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"data":[{"embedding":[1.0]}],"usage":{"prompt_tokens":1}}),
+                ),
+            )
+            .expect(0)
+            .mount(&s)
+            .await;
+        // one micro-dollar cannot cover the worst case of a long input
+        let ledger = Arc::new(Ledger::new(1));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        let long = "x".repeat(30_000_000);
+        assert_eq!(
+            a.call(&embed_req(&[&long])).await.unwrap_err(),
+            ProviderError::BudgetExceeded
+        );
+        assert_eq!(ledger.available(), 1);
+    }
+
+    #[tokio::test]
+    async fn saas_embeddings_are_settled_from_the_reported_usage() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"embedding":[1.0]}],"usage":{"prompt_tokens":2000}}),
+            ))
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        a.call(&embed_req(&["a"])).await.unwrap();
+        assert_eq!(
+            ledger.spent(),
+            PAID.cost(&Usage {
+                input_tokens: 2000,
+                ..Usage::default()
+            })
+        );
+        assert_eq!(ledger.available(), 10_000_000 - ledger.spent());
+    }
+
+    #[tokio::test]
+    async fn a_chat_200_without_usage_is_settled_at_the_reserved_worst_case() {
+        let s = MockServer::start().await;
+        serve(
+            &s,
+            200,
+            json!({"model":"m","choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}),
+        )
+        .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        a.call(&text("hi")).await.unwrap();
+        assert_eq!(ledger.spent(), chat_worst());
+    }
+
+    #[tokio::test]
+    async fn a_chat_timeout_after_the_request_was_sent_is_settled_at_the_reserved_worst_case() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(chat_ok("late", "stop"))
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_millis(200)).unwrap();
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::Timeout
+        );
+        assert_eq!(ledger.spent(), chat_worst());
+    }
+
+    #[tokio::test]
+    async fn a_chat_connection_that_was_never_made_is_released_at_no_charge() {
+        let s = MockServer::start().await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let mut c = cfg(&s);
+        c.locality = Locality::Saas;
+        c.base_url = "http://127.0.0.1:1".into();
+        c.credential_name = Some("key".into());
+        let a = OpenAiCompatAdapter::build(
+            c,
+            Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
+            Some(Budget {
+                ledger: ledger.clone(),
+                pricing: PAID,
+            }),
+            |b| b.no_proxy(),
+        )
+        .unwrap();
+        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+    }
+
+    /// A remote provider config with or without an embedding model, for the construction tests.
+    fn remote(
+        locality: Locality,
+        embeds: bool,
+        pricing: Pricing,
+    ) -> Result<OpenAiCompatAdapter, ConfigError> {
+        let mut c = OpenAiCompatConfig::ollama("m");
+        c.base_url = "https://api.example.com".into();
+        c.locality = locality;
+        c.credential_name = Some("key".into());
+        c.embedding_model = embeds.then(|| "embed-model".to_string());
+        OpenAiCompatAdapter::new(
+            c,
+            Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
+            Some(Budget {
+                ledger: Arc::new(Ledger::new(1_000_000)),
+                pricing,
+            }),
+        )
+    }
+
+    #[test]
+    fn a_remote_provider_whose_prices_cannot_cap_every_kind_it_offers_is_refused() {
+        let no_input = Pricing {
+            input_micro_per_mtok: 0,
+            ..PAID
+        };
+        let no_output = Pricing {
+            output_micro_per_mtok: 0,
+            ..PAID
+        };
+        for locality in [Locality::Saas, Locality::Unspecified] {
+            for embeds in [false, true] {
+                for (name, pricing) in [
+                    ("all zero", Pricing::default()),
+                    ("no input rate", no_input),
+                    ("no output rate", no_output),
+                ] {
+                    assert_eq!(
+                        remote(locality, embeds, pricing).err(),
+                        Some(ConfigError::UnpricedProvider),
+                        "{locality:?}, embeddings {embeds}, {name}"
+                    );
+                }
+                assert!(remote(locality, embeds, PAID).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_provider_is_not_made_to_declare_prices() {
+        let mut c = OpenAiCompatConfig::ollama("m");
+        c.embedding_model = Some("embed-model".into());
+        let budget = Budget {
+            ledger: Arc::new(Ledger::new(1)),
+            pricing: Pricing::default(),
+        };
+        assert!(OpenAiCompatAdapter::new(c, None, Some(budget)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_embedding_200_without_usage_is_settled_at_the_reserved_worst_case() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data":[{"embedding":[1.0]}]})),
+            )
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        a.call(&embed_req(&["some text to embed"])).await.unwrap();
+        let reserved = Budget {
+            ledger: ledger.clone(),
+            pricing: PAID,
+        }
+        .embedding_worst_case(&["some text to embed".to_string()]);
+        assert!(reserved > 0);
+        assert_eq!(
+            ledger.spent(),
+            reserved,
+            "no usage reported: the worst case"
+        );
+        assert_eq!(ledger.available(), 10_000_000 - reserved);
+    }
+
+    #[tokio::test]
+    async fn an_embedding_200_with_usage_but_no_prompt_count_is_settled_at_the_worst_case() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"data":[{"embedding":[1.0]}],"usage":{"total_tokens":1}}),
+                ),
+            )
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        a.call(&embed_req(&["some text to embed"])).await.unwrap();
+        let reserved = Budget {
+            ledger: ledger.clone(),
+            pricing: PAID,
+        }
+        .embedding_worst_case(&["some text to embed".to_string()]);
+        assert_eq!(ledger.spent(), reserved);
+    }
+
+    #[tokio::test]
+    async fn a_chat_200_with_only_part_of_the_usage_is_settled_at_the_reserved_worst_case() {
+        for usage in [json!({"prompt_tokens": 1}), json!({"completion_tokens": 1})] {
+            let s = MockServer::start().await;
+            serve(
+                &s,
+                200,
+                json!({"model":"m","choices":[{"message":{"content":"x"},"finish_reason":"stop"}],"usage":usage}),
+            )
+            .await;
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+            a.call(&text("hi")).await.unwrap();
+            assert_eq!(ledger.spent(), chat_worst(), "usage {usage}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_timeout_is_a_request_never_sent_and_is_released_at_no_charge() {
+        let Some(addr) = super::super::test_support::blackholed_addr() else {
+            return;
+        };
+        let s = MockServer::start().await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let mut c = cfg(&s);
+        c.locality = Locality::Saas;
+        c.base_url = format!("http://{addr}");
+        c.credential_name = Some("key".into());
+        c.timeout = Duration::from_secs(20);
+        c.connect_timeout = Duration::from_millis(300);
+        let a = OpenAiCompatAdapter::build(
+            c,
+            Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
+            Some(Budget {
+                ledger: ledger.clone(),
+                pricing: PAID,
+            }),
+            |b| b.no_proxy(),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(a.call(&text("hi")).await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the connect limit, not the overall one, ended the call"
+        );
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+    }
+
+    fn saas_at(
+        base: &str,
+        creds: Arc<dyn CredentialSource>,
+        ledger: &Arc<Ledger>,
+        timeout: Duration,
+        connect: Duration,
+    ) -> OpenAiCompatAdapter {
+        let mut c = OpenAiCompatConfig::ollama("test-model");
+        c.base_url = base.into();
+        c.locality = Locality::Saas;
+        c.credential_name = Some("key".into());
+        c.embedding_model = Some("embed-model".into());
+        c.timeout = timeout;
+        c.connect_timeout = connect;
+        OpenAiCompatAdapter::build(
+            c,
+            Some(creds),
+            Some(Budget {
+                ledger: ledger.clone(),
+                pricing: PAID,
+            }),
+            |b| b.no_proxy(),
+        )
+        .unwrap()
+    }
+    fn key_source() -> Arc<dyn CredentialSource> {
+        Arc::new(InMemoryCredentials::with("key", "sk-test"))
+    }
+    fn embed_worst(ledger: &Arc<Ledger>, inputs: &[&str]) -> u64 {
+        Budget {
+            ledger: ledger.clone(),
+            pricing: PAID,
+        }
+        .embedding_worst_case(&inputs.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_breaks_while_its_body_is_read_is_charged_for_chat_and_embeddings() {
+        let base = format!(
+            "http://{}",
+            super::super::test_support::truncated_reply_server()
+        );
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!(ledger.spent(), chat_worst());
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(a.call(&embed_req(&["hi"])).await.is_err());
+        assert_eq!(ledger.spent(), embed_worst(&ledger, &["hi"]));
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_released_unless_it_is_one_a_gateway_uses_for_giving_up() {
+        for (status, charged) in [
+            (408u16, true),
+            (502, true),
+            (504, true),
+            (400, false),
+            (401, false),
+            (429, false),
+            (500, false),
+            (503, false),
+        ] {
+            for embed in [false, true] {
+                let s = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .set_body_json(json!({"error":{"message":"x"}})),
+                    )
+                    .mount(&s)
+                    .await;
+                let ledger = Arc::new(Ledger::new(10_000_000));
+                let a = saas_at(
+                    &s.uri(),
+                    key_source(),
+                    &ledger,
+                    Duration::from_secs(5),
+                    Duration::from_secs(1),
+                );
+                let r = if embed {
+                    embed_req(&["hi"])
+                } else {
+                    text("hi")
+                };
+                assert!(a.call(&r).await.is_err());
+                let worst = if embed {
+                    embed_worst(&ledger, &["hi"])
+                } else {
+                    chat_worst()
+                };
+                let want = if charged { worst } else { 0 };
+                assert_eq!(ledger.spent(), want, "HTTP {status}, embeddings {embed}");
+                assert_eq!(
+                    ledger.available(),
+                    10_000_000 - want,
+                    "HTTP {status}, embeddings {embed}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedding_that_timed_out_after_it_was_sent_is_charged_and_one_never_connected_is_released(
+    ) {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            &s.uri(),
+            key_source(),
+            &ledger,
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+        );
+        assert_eq!(
+            a.call(&embed_req(&["hi"])).await.unwrap_err(),
+            ProviderError::Timeout
+        );
+        assert_eq!(ledger.spent(), embed_worst(&ledger, &["hi"]));
+
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            "http://127.0.0.1:1",
+            key_source(),
+            &ledger,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(a.call(&embed_req(&["hi"])).await.is_err());
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+    }
+
+    #[tokio::test]
+    async fn a_credential_that_vanishes_after_the_reservation_releases_it() {
+        let s = MockServer::start().await;
+        let creds = super::super::test_support::Vanishing::new("sk-test");
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            &s.uri(),
+            creds.clone(),
+            &ledger,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        creds.vanish();
+        assert_eq!(a.call(&text("hi")).await.unwrap_err(), ProviderError::Auth);
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+        assert_eq!(
+            a.call(&embed_req(&["hi"])).await.unwrap_err(),
+            ProviderError::Auth
+        );
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+    }
+
+    #[tokio::test]
+    async fn a_connect_limit_longer_than_the_timeout_still_releases_a_hung_connection() {
+        let Some(addr) = super::super::test_support::blackholed_addr() else {
+            return;
+        };
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas_at(
+            &format!("http://{addr}"),
+            key_source(),
+            &ledger,
+            Duration::from_millis(400),
+            Duration::from_secs(30),
+        );
+        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+    }
+
+    #[test]
+    fn the_default_connect_timeout_is_applied() {
+        assert_eq!(
+            OpenAiCompatConfig::ollama("m").connect_timeout,
+            Duration::from_secs(10)
         );
     }
 }

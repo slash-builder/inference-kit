@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Breaking (remote provider adapters, `provider-*` features): the spend ledger fails closed.** A call whose cost is unknown is charged its reserved worst case, never zero: a 200 whose usage is missing or incomplete
+  (all three adapters; Gemini's blocked prompt, which has no candidates, is the one exception and is charged for the prompt only), a timeout or a broken reply after the request was sent, and an HTTP 408, 502 or 504 (what a gateway
+  says when it gave up on a call the vendor may have finished). Released at no charge: a connection that was never made (including one that hit the connect timeout), a request that could not be built, a credential that could not be read,
+  and every other error status (4xx, 500, 503, 529). Embeddings on a remote OpenAI-compatible or Gemini adapter are reserved and capped like chat. API changes:
+  - `OpenAiCompatAdapter::new` and `GeminiAdapter::new` now return `ConfigError::UnpricedProvider` when the adapter leaves the home (for OpenAI-compatible: `Locality::Saas` and `Locality::Unspecified`; Gemini is always remote)
+    and its prices cannot cap every kind of request it offers: text needs an input and an output rate, embeddings (when an embedding model is set) need the input rate. A zero rate is refused, not read as "free".
+    `Device` and `Home` providers are not asked for prices.
+  - `AnthropicAdapter::new` returns `Result<Self, ConfigError>` instead of `Result<Self, CredentialError>` (an unreadable credential is `ConfigError::CredentialUnavailable`) and refuses an input or output rate of zero.
+  - `ConfigError` gains the variant `UnpricedProvider` (the enum is `non_exhaustive`).
+  - `AnthropicConfig`, `GeminiConfig` and `OpenAiCompatConfig` gain the public field `connect_timeout` (default 10 s); `timeout` still limits the whole request. Code that builds these structs with a literal must set it.
+    A `connect_timeout` that is not shorter than `timeout` is clamped to half of `timeout`, so the connect limit always ends a hung connection first.
+  - Added: `Ledger::settle_reserved` (charge the whole reservation), `Pricing::can_cap(RequestKind)`.
+  - Documented, not changed: a `Reservation` that is dropped without `settle`/`release` stays reserved (fail closed); a call future cancelled mid-flight leaks its reservation.
+- **Breaking (`provider-openai-compat`): a reply can now be refused for a prompt the server cut.** Ollama cuts an over-long prompt to about half its context, answers normally and reports the cut length. `OpenAiCompatConfig` gains
+  `context_tokens: Option<u32>` (default `None` = off); when it is set, `call` returns `ProviderError::ContextOverflow` instead of an answer in three cases: a prompt of more than 8 bytes per context token (refused before it is sent);
+  a reported prompt length within 16 tokens of half the context, at least 256, for a prompt of more than 8 bytes per reported token; reported prompt and completion lengths that together exceed the context by more than 16 (the server shifted its window while generating). API changes:
+  - the new public field breaks code that builds `OpenAiCompatConfig` with a struct literal (`OpenAiCompatConfig` is not `#[non_exhaustive]`); start from `OpenAiCompatConfig::ollama(..)` and assign fields;
+  - with the field set, a call that used to return an answer can return `ContextOverflow`, **after the request was made and settled**: a remote provider's spend is charged, the answer is dropped.
+  - This is a partial guard. It does not catch a cut prompt that is not very long in bytes (code, JSON or CJK between about one and two contexts long, which looks like an honest prompt of about half the context), a cached repeat that reports a short count, or a declared context
+    that differs from the server's. Set the server's context explicitly, or use an engine that answers an over-long prompt with an error (the llama.cpp server returns 400).
 - Candle 0.9.2 -> **0.11** (verified: KV isolation A/B/A on CPU and CUDA, real-weights multimodal tests).
 - `AiKitError::to_error_code()` is **deprecated**: its numbers (20-24, 13, 90) collide with the fabric `ErrorCode` space (a remote peer could trigger an ops alert). Use `to_inference_error_code()`.
 - The router keeps the original typed error when a call fails (an out-of-memory error used to become `Internal`).
