@@ -444,41 +444,68 @@ impl OpenAiCompatAdapter {
     }
 
     /// `GET /v1/models` as cards. Capacity facts are not in this endpoint, so they stay unknown. `today` is `YYYY-MM-DD`.
+    /// Fails closed exactly like [`OpenAiCompatAdapter::list_models`].
     pub async fn discover_models(&self, today: &str) -> Result<Vec<ModelCard>, ProviderError> {
-        let mut rb = self.http.get(self.url("/v1/models"));
+        Ok(self
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|id| ModelCard {
+                provider_id: self.cfg.provider_id.clone(),
+                model_id: id,
+                kinds: self.info.kinds.clone(),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                retires_at: None,
+                image_input: Cap::Unknown,
+                structured_outputs: Cap::Unknown,
+                tool_use: Cap::Unknown,
+                source: CardSource::Probed {
+                    on: today.to_string(),
+                },
+            })
+            .collect())
+    }
+
+    /// The model ids the server lists at `GET /v1/models` (`{"data": [{"id": ..}, ..]}`), in the server's order.
+    ///
+    /// The request goes through the same client as a call, so it gets the same guarantees: no redirect is followed (a 3xx is an error),
+    /// a Device or Home provider bypasses any proxy in the environment and its host name must resolve inside its locality. The reply
+    /// is **bounded** ([`MAX_LISTING_BYTES`], [`MAX_LISTED_MODELS`], [`MAX_MODEL_ID_BYTES`]) and **fails closed**: a body that is too
+    /// large, is not JSON, or has any entry without a plain, non-empty string id is `ProviderError::Other`, never a partial list.
+    pub async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let body = self.get_listing("/v1/models").await?;
+        model_ids(&body, "data", "id")
+    }
+
+    /// The models an Ollama server has pulled, from its native `GET /api/tags` (`{"models": [{"name": ..}, ..]}`). Same transport rules
+    /// and the same bounds as [`OpenAiCompatAdapter::list_models`].
+    pub async fn list_ollama_models(&self) -> Result<Vec<String>, ProviderError> {
+        let body = self.get_listing("/api/tags").await?;
+        model_ids(&body, "models", "name")
+    }
+
+    /// GET a model listing and parse it, reading at most [`MAX_LISTING_BYTES`] of the reply.
+    async fn get_listing(&self, path: &str) -> Result<Value, ProviderError> {
+        let mut rb = self.http.get(self.url(path));
         if let Some(k) = self.auth()? {
             rb = rb.bearer_auth(k);
         }
         let resp = rb.send().await.map_err(|e| self.transport(e))?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let body: Value = serde_json::from_str(&resp.text().await.map_err(|e| self.transport(e))?)
-            .unwrap_or(Value::Null);
+        let bytes = read_capped(resp, MAX_LISTING_BYTES)
+            .await
+            .map_err(|e| self.transport(e))?;
         if status != 200 {
+            // an oversized error body is not read; the status alone classifies it
+            let body = bytes
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(classify(status, retry, &body));
         }
-        Ok(body["data"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m["id"].as_str())
-                    .map(|id| ModelCard {
-                        provider_id: self.cfg.provider_id.clone(),
-                        model_id: id.to_string(),
-                        kinds: self.info.kinds.clone(),
-                        max_input_tokens: None,
-                        max_output_tokens: None,
-                        retires_at: None,
-                        image_input: Cap::Unknown,
-                        structured_outputs: Cap::Unknown,
-                        tool_use: Cap::Unknown,
-                        source: CardSource::Probed {
-                            on: today.to_string(),
-                        },
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        let bytes = bytes.ok_or(ProviderError::Other)?;
+        serde_json::from_slice(&bytes).map_err(|_| ProviderError::Other)
     }
 
     /// Is the server answering? (`GET /v1/models`)
@@ -727,6 +754,55 @@ impl OpenAiCompatAdapter {
             bytes_received: received,
         })
     }
+}
+
+/// The most of a model listing that is read. A large Ollama `/api/tags` entry is well under 1 KB, so this is room for about a thousand
+/// models; anything bigger is not a listing this adapter trusts.
+pub const MAX_LISTING_BYTES: usize = 1 << 20;
+/// The most entries a model listing may have.
+pub const MAX_LISTED_MODELS: usize = 4096;
+/// The longest model id accepted from a listing.
+pub const MAX_MODEL_ID_BYTES: usize = 256;
+
+/// Read a reply body, but no more than `cap` bytes: `Ok(None)` if it is (or announces that it is) longer. The announced length is checked
+/// first; the running total is checked on every chunk, so a chunked or lying reply is cut off as soon as it passes the cap.
+async fn read_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > cap {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Some(buf))
+}
+
+/// The ids in `body[list][*][field]`. Fails closed: a missing or non-array list, too many entries, or any entry whose id is not a non-empty
+/// string of at most [`MAX_MODEL_ID_BYTES`] without control characters makes the whole listing `ProviderError::Other`.
+fn model_ids(body: &Value, list: &str, field: &str) -> Result<Vec<String>, ProviderError> {
+    let entries = body[list].as_array().ok_or(ProviderError::Other)?;
+    if entries.len() > MAX_LISTED_MODELS {
+        return Err(ProviderError::Other);
+    }
+    entries
+        .iter()
+        .map(|m| match m[field].as_str() {
+            Some(id)
+                if !id.is_empty()
+                    && id.len() <= MAX_MODEL_ID_BYTES
+                    && !id.chars().any(char::is_control) =>
+            {
+                Ok(id.to_string())
+            }
+            _ => Err(ProviderError::Other),
+        })
+        .collect()
 }
 
 fn retry_after(h: &reqwest::header::HeaderMap) -> Option<u32> {
@@ -2956,5 +3032,280 @@ mod tests {
         assert_eq!(AddrClass::of(Locality::Home), Some(AddrClass::Home));
         assert_eq!(AddrClass::of(Locality::Saas), None);
         assert_eq!(AddrClass::of(Locality::Unspecified), None);
+    }
+
+    // ---- every household suffix is checked where it resolves, never trusted for the suffix alone ----
+
+    #[tokio::test]
+    async fn household_suffixes_are_used_only_when_they_resolve_inside_the_home() {
+        static T: &[(&str, &[&str])] = &[
+            // private, unique-local or loopback: used
+            ("nas.local", &["127.0.0.1"]),
+            ("nas.lan", &["127.0.0.1"]),
+            ("nas.home.arpa", &["127.0.0.1"]),
+            // public: refused
+            ("pub.local", &["93.184.216.34"]),
+            ("pub.lan", &["93.184.216.34"]),
+            ("pub.home.arpa", &["93.184.216.34"]),
+            ("pub6.home.arpa", &["2606:4700::1111"]),
+            ("cgnat.local", &["100.64.0.1"]),
+            ("meta.home.arpa", &["169.254.169.254"]),
+            ("mixed.local", &["127.0.0.1", "93.184.216.34"]),
+            ("none.local", &[]),
+            // the unresolvable names (`gone.*`) are not in the table: the lookup fails
+        ];
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = MockServer::start().await;
+        answers(&s).await;
+        for host in ["nas.local", "nas.lan", "nas.home.arpa"] {
+            let a = named(host, &s, Locality::Home, fake_lookup(T, &calls));
+            assert!(a.call(&text("hi")).await.is_ok(), "{host}");
+        }
+        let used = s.received_requests().await.unwrap().len();
+        assert_eq!(used, 3);
+        for host in [
+            "pub.local",
+            "pub.lan",
+            "pub.home.arpa",
+            "pub6.home.arpa",
+            "cgnat.local",
+            "meta.home.arpa",
+            "mixed.local",
+            "none.local",
+            "gone.local",
+            "gone.lan",
+            "gone.home.arpa",
+        ] {
+            let a = named(host, &s, Locality::Home, fake_lookup(T, &calls));
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::Unavailable,
+                "{host}: fails closed"
+            );
+            assert!(a.list_models().await.is_err(), "{host}: listing too");
+        }
+        assert_eq!(
+            s.received_requests().await.unwrap().len(),
+            used,
+            "nothing reached the server through a name that resolves outside the home or not at all"
+        );
+    }
+
+    #[test]
+    fn a_suffix_is_only_a_suffix_after_a_dot() {
+        // `evillocal`, `notlan`, `lan` or `local` alone are not household names; nor is a suffix in the middle
+        for u in [
+            "http://evillocal:1",
+            "http://notlan:1",
+            "http://local:1",
+            "http://lan:1",
+            "http://home.arpa.evil.example:1",
+            "http://nas.local.evil.example:1",
+        ] {
+            assert_eq!(
+                adapter_at(u, Locality::Home).err(),
+                Some(ConfigError::HomeMustBePrivate),
+                "{u}"
+            );
+        }
+    }
+
+    // ---- model listings: bounded and fail closed ----
+
+    async fn listing(s: &MockServer, p: &str, status: u16, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(s)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn list_models_reads_the_openai_and_the_ollama_listing() {
+        let s = MockServer::start().await;
+        listing(
+            &s,
+            "/v1/models",
+            200,
+            json!({"object":"list","data":[{"id":"qwen2.5:7b","object":"model"},{"id":"gemma4:12b"}]}),
+        )
+        .await;
+        listing(
+            &s,
+            "/api/tags",
+            200,
+            json!({"models":[{"name":"llama3.2:3b","model":"llama3.2:3b","size":2019393189,"details":{"family":"llama"}}]}),
+        )
+        .await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert_eq!(a.list_models().await.unwrap(), ["qwen2.5:7b", "gemma4:12b"]);
+        assert_eq!(a.list_ollama_models().await.unwrap(), ["llama3.2:3b"]);
+        // an empty listing is a valid answer, not an error
+        let e = MockServer::start().await;
+        listing(&e, "/v1/models", 200, json!({"data": []})).await;
+        let a = OpenAiCompatAdapter::new(cfg(&e), None, None).unwrap();
+        assert!(a.list_models().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_listing_fails_closed_and_is_never_partial() {
+        let long = "m".repeat(MAX_MODEL_ID_BYTES + 1);
+        let too_many: Vec<Value> = (0..=MAX_LISTED_MODELS)
+            .map(|i| json!({"id": format!("m{i}")}))
+            .collect();
+        for body in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"data": {}}),
+            json!({"data": "qwen"}),
+            json!({"data": [{"id": "ok"}, {"name": "no id"}]}),
+            json!({"data": [{"id": "ok"}, {"id": 7}]}),
+            json!({"data": [{"id": "ok"}, {"id": ""}]}),
+            json!({"data": [{"id": "ok"}, {"id": "a\nb"}]}),
+            json!({"data": [{"id": "ok"}, {"id": "a\u{0}b"}]}),
+            json!({"data": [{"id": long}]}),
+            json!({"data": too_many}),
+        ] {
+            let s = MockServer::start().await;
+            listing(&s, "/v1/models", 200, body.clone()).await;
+            let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+            assert_eq!(a.list_models().await, Err(ProviderError::Other), "{body}");
+            assert!(a.discover_models("2026-12-02").await.is_err());
+            assert!(!a.health().await);
+        }
+        // not JSON at all
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>login</html>"))
+            .mount(&s)
+            .await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert_eq!(a.list_ollama_models().await, Err(ProviderError::Other));
+        // Ollama's shape on the OpenAI path, and the other way round
+        let s = MockServer::start().await;
+        listing(&s, "/v1/models", 200, json!({"models":[{"name":"x"}]})).await;
+        listing(&s, "/api/tags", 200, json!({"data":[{"id":"x"}]})).await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert_eq!(a.list_models().await, Err(ProviderError::Other));
+        assert_eq!(a.list_ollama_models().await, Err(ProviderError::Other));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_listing_is_refused() {
+        // valid JSON, one byte over the cap
+        let pad = MAX_LISTING_BYTES - r#"{"data":[],"pad":""}"#.len() + 1;
+        let big = json!({"data": [], "pad": "x".repeat(pad)});
+        assert_eq!(
+            serde_json::to_vec(&big).unwrap().len(),
+            MAX_LISTING_BYTES + 1
+        );
+        let s = MockServer::start().await;
+        listing(&s, "/v1/models", 200, big).await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert_eq!(a.list_models().await, Err(ProviderError::Other));
+        // exactly at the cap is read
+        let fits = json!({"data": [], "pad": "x".repeat(pad - 1)});
+        let s = MockServer::start().await;
+        listing(&s, "/v1/models", 200, fits).await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert!(a.list_models().await.unwrap().is_empty());
+    }
+
+    /// A server that answers with a chunked body (no length announced) that never stops: only the running total can cut it off.
+    fn endless_chunked_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("local address").to_string();
+        std::thread::spawn(move || {
+            while let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 65536];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n",
+                );
+                let chunk = format!("{:x}\r\n{}\r\n", 16 * 1024, " ".repeat(16 * 1024));
+                // stops when the client hangs up (or after 64 MiB, far past the cap)
+                for _ in 0..4096 {
+                    if conn.write_all(chunk.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_endless_chunked_listing_is_cut_off_at_the_cap() {
+        let mut c = OpenAiCompatConfig::ollama("m");
+        c.base_url = format!("http://{}", endless_chunked_server());
+        c.timeout = Duration::from_secs(20);
+        let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
+        assert_eq!(a.list_models().await, Err(ProviderError::Other));
+        assert_eq!(a.list_ollama_models().await, Err(ProviderError::Other));
+    }
+
+    #[tokio::test]
+    async fn a_listing_is_never_redirected() {
+        use super::super::test_support::{received, redirector_and_trap};
+        for status in [301u16, 302, 303, 307, 308] {
+            for locality in [Locality::Device, Locality::Home, Locality::Saas] {
+                let (redirector, trap) = redirector_and_trap(status).await;
+                let a = if locality == Locality::Saas {
+                    saas(
+                        &redirector,
+                        &Arc::new(Ledger::new(10_000_000)),
+                        PAID,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap()
+                } else {
+                    let mut c = cfg(&redirector);
+                    c.locality = locality;
+                    OpenAiCompatAdapter::new(c, None, None).unwrap()
+                };
+                assert!(a.list_models().await.is_err(), "{status} {locality:?}");
+                assert!(
+                    a.list_ollama_models().await.is_err(),
+                    "{status} {locality:?}"
+                );
+                assert_eq!(received(&redirector).await, 2);
+                assert_eq!(received(&trap).await, 0, "{status} {locality:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_error_status_is_classified_and_the_key_is_sent() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer sk-test"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"error":{"message":"bad key"}})),
+            )
+            .mount(&s)
+            .await;
+        let a = saas(
+            &s,
+            &Arc::new(Ledger::new(10_000_000)),
+            PAID,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(a.list_models().await, Err(ProviderError::Auth));
+        // an error status with an oversized body is still classified by its status
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(503).set_body_string("x".repeat(MAX_LISTING_BYTES + 1)),
+            )
+            .mount(&s)
+            .await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert_eq!(a.list_models().await, Err(ProviderError::Overloaded));
     }
 }
