@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Egress: class names, a person's subject id and provider ids are compared in one canonical form (ASCII-trimmed, lower-cased; letters, digits and `_ - . : /` only) inside `Policy::decide`, so a deny for `health`, for Person `alice` or for provider `claude` also denies `Health `, `Alice` and `Claude`. A name outside that charset is refused, not rewritten, and fails closed (held back from every provider that leaves the home; in a deny rule it matches everything it could name; in an allow rule it covers nothing). A deny for a class also covers the classes under it (`health` covers `health.records`, `health/labs`, `health-labs`); an allow stays exact. Any class with a `credentials` segment (`credentials.wifi`, `credentials/api`, `credentials-`) is held back like `credentials`.
+- **Behaviour change:** a class name or person id outside the charset (for example `santé`, `tax records`, an email address) can no longer be sent to a remote provider.
+- **API addition:** `DenyReason::UnreadableName` (the enum is not `#[non_exhaustive]`, so an exhaustive `match` on `DenyReason` needs a new arm). It is the reason for the names above; before, such labels were reported as `CredentialsNeverLeave`.
+
 ### Changed
 - **Provider adapters never follow an HTTP redirect.** A 3xx answer is an error: a 307 or 308 would otherwise replay the request body (the prompt) to an origin that was never configured, classified or audited. Applies to all three adapters and every locality.
 - **OpenAI-compatible adapter: the base URL is parsed once and classified from that parse.** The locality check uses the same parser that connects (`reqwest::Url`), and requests are built from the parsed URL. `OpenAiCompatAdapter::new` now returns `ConfigError::BadUrl` for a base URL with a scheme other than http(s), user-info, a query or a fragment.
