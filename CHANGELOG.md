@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Packaging: the published crate is now built from an `include` allow-list (sources, manifest, README, LICENSE, CHANGELOG), local cargo configuration is excluded, and `make package-check` / CI fail if the package list would contain anything else.
+- A catalog entry with a bare `files:` key (a YAML null) is refused by the strict YAML reader introduced in #14 (`expected sequence start`); write `files: []` for none. Only the test fixture in `tests/multimodal.rs` changed, not the product code.
 - **Provider adapters never follow an HTTP redirect.** A 3xx answer is an error: a 307 or 308 would otherwise replay the request body (the prompt) to an origin that was never configured, classified or audited. Applies to all three adapters and every locality.
 - **OpenAI-compatible adapter: the base URL is parsed once and classified from that parse.** The locality check uses the same parser that connects (`reqwest::Url`), and requests are built from the parsed URL. `OpenAiCompatAdapter::new` now returns `ConfigError::BadUrl` for a base URL with a scheme other than http(s), user-info, a query or a fragment.
   A `Device` or `Home` provider bypasses any `HTTP(S)_PROXY` in the environment. `Home` no longer accepts 169.254.0.0/16 (link-local, which includes the cloud metadata address). A trailing dot (`localhost.`, `nas.lan.`) is accepted once.
