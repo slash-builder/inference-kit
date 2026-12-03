@@ -728,12 +728,16 @@ impl OpenAiCompatAdapter {
             .as_str()
             .unwrap_or(&self.cfg.model)
             .to_string();
+        let total_tokens = usage
+            .input_tokens
+            .saturating_add(usage.output_tokens)
+            .min(u32::MAX as u64) as u32;
         Ok(ProviderReply {
             output: Output::Text(InferenceResponse {
                 completion: text.to_string(),
-                total_tokens: (usage.input_tokens + usage.output_tokens) as u32,
-                prompt_tokens: usage.input_tokens as u32,
-                completion_tokens: usage.output_tokens as u32,
+                total_tokens,
+                prompt_tokens: usage.input_tokens.min(u32::MAX as u64) as u32,
+                completion_tokens: usage.output_tokens.min(u32::MAX as u64) as u32,
                 inference_ms: 0,
                 model_version: served.clone(),
                 quantization: "n/a (server)".into(),
@@ -884,8 +888,8 @@ fn embedding_vectors(resp: &Value) -> Result<Vec<Vec<f32>>, ProviderError> {
                 .iter()
                 .map(|x| {
                     x.as_f64()
-                        .filter(|f| f.is_finite())
                         .map(|f| f as f32)
+                        .filter(|f| f.is_finite())
                         .ok_or_else(bad)
                 })
                 .collect()
@@ -3867,6 +3871,10 @@ mod tests {
                 "{what}"
             );
         }
+        // a finite f64 value that overflows f32 to infinity must fail closed, never return Inf/NaN
+        let overflow: Value = serde_json::json!({"data": [{"embedding": [1.0, 1e308]}]});
+        assert_eq!(embedding_vectors(&overflow), Err(ProviderError::InvalidResponse));
+
         // an oversized embedding reply, announced
         let s = MockServer::start().await;
         let big = format!(

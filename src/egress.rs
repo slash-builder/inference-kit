@@ -127,7 +127,9 @@ pub fn is_remote_proxied_model(model_id: &str) -> bool {
     if id.chars().any(char::is_control) {
         return true;
     }
-    match id.rsplit_once(':') {
+    // Strip any OCI `@sha256:...` digest suffix before splitting on the tag `:`.
+    let without_digest = id.split_once('@').map_or(id, |(head, _)| head);
+    match without_digest.rsplit_once(':') {
         Some((_, tag)) => {
             let tag = tag.trim().to_ascii_lowercase();
             tag == "cloud" || tag.ends_with("-cloud")
@@ -646,6 +648,7 @@ mod tests {
             "gpt-oss:120b-cloud",
             "qwen3-coder:480B-CLOUD",
             "hf.co/org/model:cloud",
+            "kimi-k2.6:cloud@sha256:abcdef0123456789",
             "kimi-k2.6: cloud",
             "x:\u{7}local",
         ] {
