@@ -3873,7 +3873,10 @@ mod tests {
         }
         // a finite f64 value that overflows f32 to infinity must fail closed, never return Inf/NaN
         let overflow: Value = serde_json::json!({"data": [{"embedding": [1.0, 1e308]}]});
-        assert_eq!(embedding_vectors(&overflow), Err(ProviderError::InvalidResponse));
+        assert_eq!(
+            embedding_vectors(&overflow),
+            Err(ProviderError::InvalidResponse)
+        );
 
         // an oversized embedding reply, announced
         let s = MockServer::start().await;
