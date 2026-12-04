@@ -86,7 +86,50 @@ pipeline {
               cargo clippy --all-targets -- -D warnings
               cargo test
               cargo build --release
+              # Package gate: the published crate must contain only the allow-listed
+              # files. Runs on every build so a regression is caught in the PR,
+              # not at publish time.
+              ./scripts/check-package.sh
             '''
+          }
+        }
+
+        stage('linux-amd64 (features)') {
+          // `default = []`, so the leg above compiles and tests only the core crate. Every provider adapter and
+          // every Candle backend sits behind a feature and was never built, linted or tested by CI. This leg runs
+          // them, in the same pinned container and with the same relative CARGO_HOME. It is a gate like the leg
+          // above, not an optional leg.
+          //   - provider-*, claude-proxy, conformance: tested against in-process mock servers (wiremock); no network,
+          //     no key.
+          //   - candle: the unit tests, the CLI tests and the tests/ targets. The `#[ignore]`d tests need model
+          //     weights and stay out (they are run by hand, see tests/multimodal.rs).
+          //   - NOT covered: `cuda` (needs nvcc and a GPU).
+          // Its own target dir: this leg runs beside the legs above in one workspace (`reuseNode true`), and cargo
+          // serialises two builds on one target dir with a lock, which would make the stages wait for each other.
+          // (The same reason as the arm64 leg's `target-arm64`.)
+          agent { docker { image RUST_IMAGE; reuseNode true } }
+          steps {
+            timeout(time: 30, unit: 'MINUTES') {
+              sh '''
+                rustup component add clippy
+                export CARGO_TARGET_DIR="$PWD/target-features"
+                # This leg is a fourth cargo tree on a node with three executors, and cargo defaults to one job
+                # per core. Cap it so it cannot starve the legs beside it. Raise it if it becomes the slow leg.
+                export CARGO_BUILD_JOBS=4
+                # The provider tests talk to a mock server on 127.0.0.1. With a proxy in the environment, reqwest
+                # sends that traffic to the proxy instead and the tests fail. Exempt loopback, and keep whatever
+                # either spelling of the variable already held.
+                export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}${no_proxy:+,$no_proxy}"
+                export no_proxy="$NO_PROXY"
+
+                PROVIDERS=provider-anthropic,provider-openai-compat,provider-gemini,claude-proxy,conformance
+                cargo clippy --all-targets --features "$PROVIDERS" -- -D warnings
+                cargo test --features "$PROVIDERS"
+
+                cargo clippy --all-targets --features candle -- -D warnings
+                cargo test --features candle
+              '''
+            }
           }
         }
 
@@ -238,7 +281,13 @@ pipeline {
             fi
 
             # Cargo registry auth.
-            mkdir -p "$CARGO_HOME"
+            # Registry auth lives in a throwaway CARGO_HOME OUTSIDE the workspace
+            # (the container's own filesystem, gone with the container), so it can
+            # never be part of the packaged tree. The workspace-relative CARGO_HOME
+            # set in `environment` above is for the build stages only.
+            CARGO_HOME="$(mktemp -d)"
+            export CARGO_HOME
+            trap 'rm -rf "$CARGO_HOME"' EXIT
             cat >> "$CARGO_HOME/config.toml" <<EOF
 [registries.lockamy]
 index = "sparse+${NEXUS_URL}/repository/cargo-group/"
@@ -255,6 +304,17 @@ EOF
             printf '[registries.lockamy]\ntoken = "%s"\n[registries.lockamy-hosted]\ntoken = "%s"\n' \
               "${BASIC}" "${BASIC}" >> "$CARGO_HOME/credentials.toml"
             chmod 0600 "$CARGO_HOME/credentials.toml"
+
+            # --allow-dirty stays only because the version bump above edits Cargo.toml
+            # (and the build creates Cargo.lock). Refuse to publish if anything else is
+            # dirty or untracked, then run the package gate. Names only are printed.
+            unexpected=$(git status --porcelain --untracked-files=all | grep -v -E '^( M|[?][?]) Cargo[.](toml|lock)$' || true)
+            if [ -n "$unexpected" ]; then
+              echo "Refusing to publish: unexpected files in the workspace:"
+              printf '%s\n' "$unexpected" | cut -c4-
+              exit 1
+            fi
+            ./scripts/check-package.sh
 
             # Publish (allow-dirty: the version was just set in-tree).
             # Idempotent: a version already present on Nexus is treated as success,

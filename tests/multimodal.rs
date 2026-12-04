@@ -53,12 +53,23 @@ fn junk_catalog(dir: &tempfile::TempDir, hash_ok: bool) -> String {
     };
     let l = |i: usize| files[i].1.clone();
     let entry = |id: &str, cap: &str, main: usize, extra: &[(&str, usize)]| {
-        let extras: String = extra
-            .iter()
-            .map(|(role, i)| format!("      - {{role: {role}, location: \"file://{}\", hash: \"{}\", size_bytes: 6}}\n", l(*i), h(*i)))
-            .collect();
+        // A model with no extra files says `files: []`: a bare `files:` is YAML null, which strict parsing (serde-saphyr
+        // >= 2.2) rightly refuses for a list instead of reading it as empty.
+        let extras: String = if extra.is_empty() {
+            " []\n".to_string()
+        } else {
+            std::iter::once("\n".to_string())
+                .chain(extra.iter().map(|(role, i)| {
+                    format!(
+                        "      - {{role: {role}, location: \"file://{}\", hash: \"{}\", size_bytes: 6}}\n",
+                        l(*i),
+                        h(*i)
+                    )
+                }))
+                .collect()
+        };
         format!(
-            "  - id: {id}\n    version: \"1.0.0\"\n    os_arch: [x86_64]\n    quantization_variants: [default]\n    default_quantization: default\n    hash: \"{}\"\n    size_bytes: 4\n    location: \"file://{}\"\n    files:\n{extras}    metadata:\n      parameters: 1\n      context_window: 77\n      vram_required_mb: 1\n      inference_latency_ms: 0\n      framework: candle\n      custom: {{kind: {cap}, architecture: sd_turbo}}\n",
+            "  - id: {id}\n    version: \"1.0.0\"\n    os_arch: [x86_64]\n    quantization_variants: [default]\n    default_quantization: default\n    hash: \"{}\"\n    size_bytes: 4\n    location: \"file://{}\"\n    files:{extras}    metadata:\n      parameters: 1\n      context_window: 77\n      vram_required_mb: 1\n      inference_latency_ms: 0\n      framework: candle\n      custom: {{kind: {cap}, architecture: sd_turbo}}\n",
             h(main),
             l(main)
         )

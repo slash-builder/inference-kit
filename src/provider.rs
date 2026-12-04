@@ -9,14 +9,16 @@
 //! - a **refusal** (`FinishReason::Refusal`) is a *result*, returned as is, and **never causes a second hop**;
 //! - a provider **error** moves to the next hop, which gets its own fresh decision;
 //! - the number of remote hops is capped ([`ChainConfig::max_remote_hops`]) because content already sent cannot be taken back;
-//! - an audit record is produced for every remote or denied request and never contains content.
+//! - an audit record is produced for every remote or denied request and never contains content;
+//! - a Device or Home provider serving a model its server only proxies elsewhere (an Ollama `:cloud` model) is decided as **SaaS**
+//!   ([`crate::egress::effective_locality`]): with no explicit allow rule it is denied and never called.
 //!
 //! Real adapters (Anthropic, Gemini, an OpenAI-compatible local server) implement [`ProviderAdapter`] in their own modules; the
 //! [`ScriptedProvider`] here is the test double the conformance suite and the egress tests use.
 
 use crate::egress::{
-    Attempt, AuditSink, DenyReason, EgressRecord, Label, Locality, Outcome, Policy, ProviderInfo,
-    Purpose, Verdict,
+    effective_locality, Attempt, AuditSink, DenyReason, EgressRecord, Label, Locality, Outcome,
+    Policy, ProviderInfo, Purpose, Verdict,
 };
 use crate::error::AiKitError;
 use crate::modality::{Output, Request, RequestKind};
@@ -66,6 +68,12 @@ pub enum ProviderError {
     BudgetExceeded,
     /// The server does not have the requested model (a local server that has not pulled it, a retired id).
     ModelNotFound,
+    /// The server answered 200 but the reply is not one this adapter can trust: larger than the response cap, not JSON, not an
+    /// object, or missing (or mistyping) the fields that carry the answer. Never mapped to an empty answer.
+    InvalidResponse,
+    /// The request would send content out of the home through a provider declared local: the model is one a local server only
+    /// proxies to a remote service (see [`crate::egress::is_remote_proxied_model`]). Refused before anything is sent.
+    EgressRefused,
     Other,
 }
 
@@ -82,6 +90,8 @@ impl ProviderError {
             ProviderError::ContextOverflow => "context_overflow",
             ProviderError::BudgetExceeded => "budget_exceeded",
             ProviderError::ModelNotFound => "model_not_found",
+            ProviderError::InvalidResponse => "invalid_response",
+            ProviderError::EgressRefused => "egress_refused",
             ProviderError::Other => "other",
         }
     }
@@ -167,10 +177,17 @@ pub async fn run_chain_recorded(
     let mut result: Option<ProviderReply> = None;
 
     for provider in chain {
-        let info = provider.info();
-        if !info.kinds.contains(&kind) {
+        let declared = provider.info();
+        if !declared.kinds.contains(&kind) {
             continue;
         }
+        // the policy is asked about where the content really goes: a Device or Home provider serving a model its server only proxies to
+        // a remote service is decided (and counted, and recorded) as SaaS, whatever the adapter declared
+        let effective = ProviderInfo {
+            locality: effective_locality(declared.locality, provider.model_id()),
+            ..declared.clone()
+        };
+        let info = &effective;
         any_capable = true;
         let n = attempts.len() as u32 + 1;
         let mk = |outcome: Outcome,
@@ -196,9 +213,9 @@ pub async fn run_chain_recorded(
                 blocked_by_policy = true;
                 let outcome = match reason {
                     DenyReason::RuleDenies => Outcome::DeniedPolicy,
-                    DenyReason::Unlabelled | DenyReason::CredentialsNeverLeave => {
-                        Outcome::BlockedLabel
-                    }
+                    DenyReason::Unlabelled
+                    | DenyReason::CredentialsNeverLeave
+                    | DenyReason::UnreadableName => Outcome::BlockedLabel,
                 };
                 attempts.push(mk(outcome, rules, None, 0, 0));
                 continue;
@@ -311,6 +328,25 @@ impl ScriptedProvider {
         })
     }
 
+    /// Like [`ScriptedProvider::new`], but serving `model` (the id the executor sees through [`ProviderAdapter::model_id`]).
+    pub fn with_model(
+        provider_id: &str,
+        locality: Locality,
+        kinds: &[RequestKind],
+        model: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            info: ProviderInfo {
+                provider_id: provider_id.into(),
+                locality,
+                kinds: kinds.to_vec(),
+            },
+            model: model.into(),
+            script: Mutex::new(VecDeque::new()),
+            calls: AtomicU32::new(0),
+        })
+    }
+
     /// Queue the next answers; when the queue is empty it answers "ok".
     pub fn then(
         self: Arc<Self>,
@@ -405,6 +441,95 @@ mod tests {
         match &r.output {
             Output::Text(t) => t.completion.clone(),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_provider_serving_a_cloud_proxied_model_is_decided_as_saas_and_never_called() {
+        for model in [
+            "kimi-k2.6:cloud",
+            "kimi-k2.6:CLOUD",
+            "  kimi-k2.6:cloud  ",
+            "gpt-oss:120b-cloud",
+        ] {
+            for declared in [Locality::Device, Locality::Home] {
+                let ollama = ScriptedProvider::with_model("ollama", declared, &[TEXT], model);
+                let sink = VecSink::default();
+                let e = run_chain(
+                    &chain(&[&ollama]),
+                    &Policy::default(),
+                    &label(),
+                    &req(),
+                    &cfg(),
+                    &sink,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(e, AiKitError::RequiresShareable { .. }),
+                    "{model:?} {declared:?}: {e:?}"
+                );
+                assert_eq!(ollama.calls(), 0, "{model:?} {declared:?} was called");
+                let rec = sink.0.lock().unwrap();
+                assert_eq!(rec.len(), 1, "the denial is audited");
+                assert_eq!(rec[0].attempts[0].locality, Locality::Saas);
+                assert_eq!(rec[0].attempts[0].outcome, Outcome::BlockedLabel);
+            }
+        }
+        // a rule for some OTHER provider does not open it
+        let ollama = ScriptedProvider::with_model("ollama", Locality::Device, &[TEXT], "x:cloud");
+        let other = Policy {
+            version: 1,
+            rules: vec![Rule::allow("c", ProviderMatch::Id("claude".into()), &[])],
+        };
+        let sink = VecSink::default();
+        assert!(
+            run_chain(&chain(&[&ollama]), &other, &label(), &req(), &cfg(), &sink)
+                .await
+                .is_err()
+        );
+        assert_eq!(ollama.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_saas_rule_for_the_provider_lets_a_cloud_proxied_model_through_as_a_remote_hop(
+    ) {
+        let ollama = ScriptedProvider::with_model("ollama", Locality::Device, &[TEXT], "x:cloud");
+        let p = Policy {
+            version: 3,
+            rules: vec![Rule::allow(
+                "ollama-cloud",
+                ProviderMatch::Id("ollama".into()),
+                &[],
+            )],
+        };
+        let sink = VecSink::default();
+        let (_, rec) = run_chain(&chain(&[&ollama]), &p, &label(), &req(), &cfg(), &sink)
+            .await
+            .unwrap();
+        assert_eq!(ollama.calls(), 1);
+        assert_eq!(rec.attempts[0].locality, Locality::Saas);
+        assert_eq!(rec.attempts[0].rules, vec![("ollama-cloud".to_string(), 1)]);
+        assert_eq!(sink.0.lock().unwrap().len(), 1, "a remote hop is audited");
+    }
+
+    #[tokio::test]
+    async fn a_local_model_on_a_device_provider_still_needs_no_rule() {
+        for model in ["llama3.2:3b", "cloud:7b", "cloudy", "qwen3:8b-cloudless"] {
+            let ollama = ScriptedProvider::with_model("ollama", Locality::Device, &[TEXT], model);
+            let sink = VecSink::default();
+            let (_, rec) = run_chain(
+                &chain(&[&ollama]),
+                &Policy::default(),
+                &label(),
+                &req(),
+                &cfg(),
+                &sink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rec.attempts[0].locality, Locality::Device, "{model}");
+            assert_eq!(ollama.calls(), 1, "{model}");
         }
     }
 
@@ -579,6 +704,10 @@ mod tests {
             vec!["notes"],
             vec!["notes", "photos"],
             vec!["credentials"],
+            vec!["Credentials "],
+            vec!["notes", "credentials/api"],
+            vec!["notes", "Photos "],
+            vec!["notes", "ph\u{200b}otos"],
             vec![],
         ];
         let subjects = [
@@ -621,7 +750,10 @@ mod tests {
                             "called without an allow: {c:?} {s:?} v{}",
                             pol.version
                         );
-                        assert!(!l.classes.contains(crate::egress::CREDENTIALS_CLASS));
+                        assert!(!l
+                            .classes
+                            .iter()
+                            .any(|c| crate::egress::is_credentials_or_unreadable(c)));
                         assert!(r.is_ok());
                     } else {
                         assert!(r.is_err(), "no call and no error");

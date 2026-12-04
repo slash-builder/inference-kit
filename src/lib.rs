@@ -70,6 +70,7 @@ pub mod credentials;
 pub mod egress;
 pub mod error;
 pub mod hybrid;
+mod licence;
 pub mod modality;
 pub mod model_card;
 pub mod planner;
@@ -83,6 +84,12 @@ pub mod providers;
 pub mod registry;
 pub mod routed;
 pub mod router;
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-gemini",
+    feature = "claude-proxy"
+))]
+mod sensitive_header;
 pub mod service;
 pub mod types;
 mod yaml;
