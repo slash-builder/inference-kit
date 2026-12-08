@@ -74,6 +74,10 @@ pub enum ProviderError {
     /// The request would send content out of the home through a provider declared local: the model is one a local server only
     /// proxies to a remote service (see [`crate::egress::is_remote_proxied_model`]). Refused before anything is sent.
     EgressRefused,
+    /// Reasoning was switched off for this provider, but the reply carried reasoning anyway (a `reasoning_content` or `reasoning` field,
+    /// or a non-empty `<think>` block at the start of the content). The server or its chat template ignored the switch. The answer is
+    /// dropped, because it was produced under settings the caller did not ask for; it counts against the provider's health.
+    ReasoningNotOff,
     Other,
 }
 
@@ -92,6 +96,7 @@ impl ProviderError {
             ProviderError::ModelNotFound => "model_not_found",
             ProviderError::InvalidResponse => "invalid_response",
             ProviderError::EgressRefused => "egress_refused",
+            ProviderError::ReasoningNotOff => "reasoning_not_off",
             ProviderError::Other => "other",
         }
     }
