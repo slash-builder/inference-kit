@@ -122,29 +122,38 @@ impl Locality {
     }
 }
 
-/// Is this model id one that a **local** server only proxies to a remote service?
+/// Does this model id **name** a model that a local server only proxies to a remote service? **Detection is by name only.**
 ///
 /// Ollama lists "cloud" models (`kimi-k2.6:cloud`, `gpt-oss:120b-cloud`, `qwen3-coder:480b-cloud`) next to the ones it runs itself. The
 /// server is on loopback, so every address check passes, but the content sent to such a model is forwarded to ollama.com: it leaves the
-/// home. The marker is the **tag** (the part after the last `:`): exactly `cloud`, or ending in `-cloud`, compared case-insensitively
-/// after trimming surrounding whitespace (`" kimi-k2.6:CLOUD "` is one). A model *named* `cloud` (`cloud:7b`) or `cloudy` is not.
+/// home. This recognises **Ollama's naming** for them: the **tag** (the part after the last `:`) is exactly `cloud` or ends in
+/// `-cloud`, compared case-insensitively after trimming surrounding whitespace (`" kimi-k2.6:CLOUD "` is one). A model *named* `cloud`
+/// (`cloud:7b`) or `cloudy` is not. The tag is read both from the id as given and from the id with any `@...` digest suffix removed
+/// (everything from the first `@`), and the model is reported proxied if **either** matches, so a digest cannot hide the tag
+/// (`kimi:cloud@sha256:...`) and an `@` before the tag cannot either (`foo@x:cloud`).
 ///
-/// An id that carries a control character cannot be read reliably and is treated as remote-proxied (fail closed). An empty id has no
-/// tag and is not (a server asked for no model names none to forward to).
+/// **What this does not catch.** A cloud model copied or aliased under another name (`ollama cp kimi-k2.6:cloud assistant`, or a
+/// Modelfile `FROM kimi-k2.6:cloud` built as `assistant:latest`) is forwarded to ollama.com just the same, but its name carries no
+/// marker and it is **not recognised**: it is treated as local. Only the server's model metadata can tell, and reading it is a
+/// follow-up, not done here. Where that matters, do not declare an Ollama server that can pull cloud models as `Device` or `Home`.
+///
+/// An id that carries a control character cannot be read reliably and is treated as remote-proxied. An empty id has no tag and is not
+/// (a server asked for no model names none to forward to).
 pub fn is_remote_proxied_model(model_id: &str) -> bool {
     let id = model_id.trim();
     if id.chars().any(char::is_control) {
         return true;
     }
-    // Strip any OCI `@sha256:...` digest suffix before splitting on the tag `:`.
-    let without_digest = id.split_once('@').map_or(id, |(head, _)| head);
-    match without_digest.rsplit_once(':') {
-        Some((_, tag)) => {
+    let has_cloud_tag = |name: &str| {
+        name.rsplit_once(':').is_some_and(|(_, tag)| {
             let tag = tag.trim().to_ascii_lowercase();
             tag == "cloud" || tag.ends_with("-cloud")
-        }
-        None => false,
-    }
+        })
+    };
+    // An OCI `@sha256:...` digest suffix would otherwise hide the tag; stripping at the first `@` would hide a tag after an `@`
+    // (`foo@x:cloud`). Either reading that finds the marker counts.
+    let without_digest = id.split_once('@').map_or(id, |(head, _)| head);
+    has_cloud_tag(id) || has_cloud_tag(without_digest)
 }
 
 /// Where content sent to `model_id` through a provider declared at `declared` really goes. A provider that does not leave the home
@@ -663,6 +672,10 @@ mod tests {
         ] {
             assert!(is_remote_proxied_model(id), "{id:?}");
         }
+        // an `@` before the tag: stripping at the first `@` alone made this local; either reading that finds the marker counts
+        for id in ["foo@x:cloud", "foo@x:120b-cloud", "a@b@c:CLOUD"] {
+            assert!(is_remote_proxied_model(id), "{id:?}");
+        }
         for id in [
             "llama3.2:3b",
             "cloud:7b",
@@ -671,6 +684,8 @@ mod tests {
             "qwen3:8b-cloudless",
             "my-cloud-model:latest",
             "",
+            // a cloud model copied or aliased under another name: by name it cannot be told apart (the documented gap)
+            "assistant:latest",
         ] {
             assert!(!is_remote_proxied_model(id), "{id:?}");
         }

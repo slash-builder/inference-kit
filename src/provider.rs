@@ -10,7 +10,7 @@
 //! - a provider **error** moves to the next hop, which gets its own fresh decision;
 //! - the number of remote hops is capped ([`ChainConfig::max_remote_hops`]) because content already sent cannot be taken back;
 //! - an audit record is produced for every remote or denied request and never contains content;
-//! - a Device or Home provider serving a model its server only proxies elsewhere (an Ollama `:cloud` model) is decided as **SaaS**
+//! - a Device or Home provider serving a model its server only proxies elsewhere (an Ollama `:cloud` model, recognised by its name only) is decided as **SaaS**
 //!   ([`crate::egress::effective_locality`]): with no explicit allow rule it is denied and never called.
 //!
 //! Real adapters (Anthropic, Gemini, an OpenAI-compatible local server) implement [`ProviderAdapter`] in their own modules; the

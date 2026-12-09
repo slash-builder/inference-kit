@@ -25,6 +25,11 @@
 //! to send** to one ([`ProviderError::EgressRefused`]) unless the caller opted in with
 //! [`OpenAiCompatAdapter::allow_remote_proxied_models`], which it should do only when its egress policy holds such a rule.
 //!
+//! **Such models are recognised by name only** ([`crate::egress::is_remote_proxied_model`]: Ollama's `:cloud` and `-cloud` tags). A
+//! cloud model copied or aliased under another name (`ollama cp`, a Modelfile `FROM x:cloud`) is **not** recognised: the adapter treats
+//! it as local and sends to it. Reading the server's model metadata to tell is a follow-up. Do not declare an Ollama server that can
+//! pull cloud models as `Device` or `Home` where that matters.
+//!
 //! **Bounded replies.** A chat or embedding reply is read up to [`MAX_RESPONSE_BYTES`] (1 MiB) and no further, whether or not it
 //! announces its length; a longer one, or one that is not the JSON object the endpoint promises (missing `choices`/`message`/`data`,
 //! content that is not a string, a vector entry that is not a number) is [`ProviderError::InvalidResponse`], never an empty answer.
