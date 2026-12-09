@@ -6,7 +6,7 @@
 //!   (a server reachable from the network is not "this device").
 //! - [`Locality::Home`]: another machine in the household. Allowed on a private (LAN) address; the egress policy still sees it as staying
 //!   in the home.
-//! - [`Locality::Saas`]: a third party. Requires a credential **name** and a spend budget ([`Ledger`] + [`Pricing`]); the content leaves
+//! - [`Locality::Saas`]: a third party. Requires a credential **name** and a spend budget ([`Ledger`](crate::budget::Ledger) + [`Pricing`](crate::budget::Pricing)); the content leaves
 //!   the home, so the egress policy must allow it hop by hop.
 //!
 //! A credential, when there is one, is read through the [`CredentialSource`] on every call and sent as a bearer token; a local server needs
@@ -2590,7 +2590,10 @@ mod tests {
             |b| b.no_proxy(),
         )
         .unwrap();
-        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::Network
+        );
         assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
     }
 
@@ -2797,7 +2800,10 @@ mod tests {
         )
         .unwrap();
         let started = std::time::Instant::now();
-        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::Timeout
+        );
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the connect limit, not the overall one, ended the call"
@@ -2909,8 +2915,9 @@ mod tests {
                     c.locality = locality;
                     OpenAiCompatAdapter::new(c, None, None).unwrap()
                 };
-                assert!(
-                    a.call(&text("a private prompt")).await.is_err(),
+                assert_eq!(
+                    a.call(&text("a private prompt")).await.unwrap_err(),
+                    ProviderError::Other,
                     "{status} {locality:?}: a redirect is not a reply"
                 );
                 assert_eq!(
@@ -3137,8 +3144,9 @@ mod tests {
             "http://127.0.0.1%2eevil.example:1",
             "http://localhost..:1",
         ] {
-            assert!(
-                adapter_at(u, Locality::Device).is_err(),
+            assert_eq!(
+                adapter_at(u, Locality::Device).err(),
+                Some(ConfigError::DeviceMustBeLoopback),
                 "{u} must not be a Device"
             );
         }
@@ -3149,8 +3157,9 @@ mod tests {
             "http://[::ffff:192.168.0.10]:1",
             "http://8.8.8.8:1",
         ] {
-            assert!(
-                adapter_at(u, Locality::Home).is_err(),
+            assert_eq!(
+                adapter_at(u, Locality::Home).err(),
+                Some(ConfigError::HomeMustBePrivate),
                 "{u} must not be Home"
             );
         }
@@ -3223,7 +3232,10 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(1),
         );
-        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::Network
+        );
         assert_eq!(ledger.spent(), chat_worst());
         let ledger = Arc::new(Ledger::new(10_000_000));
         let a = saas_at(
@@ -3233,7 +3245,10 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(1),
         );
-        assert!(a.call(&embed_req(&["hi"])).await.is_err());
+        assert_eq!(
+            a.call(&embed_req(&["hi"])).await.unwrap_err(),
+            ProviderError::Network
+        );
         assert_eq!(ledger.spent(), embed_worst(&ledger, &["hi"]));
     }
 
@@ -3284,15 +3299,21 @@ mod tests {
 
     #[tokio::test]
     async fn an_error_status_is_released_unless_it_is_one_a_gateway_uses_for_giving_up() {
-        for (status, charged) in [
-            (408u16, true),
-            (502, true),
-            (504, true),
-            (400, false),
-            (401, false),
-            (429, false),
-            (500, false),
-            (503, false),
+        for (status, charged, want_err) in [
+            (408u16, true, ProviderError::Other),
+            (502, true, ProviderError::Unavailable),
+            (504, true, ProviderError::Timeout),
+            (400, false, ProviderError::Other),
+            (401, false, ProviderError::Auth),
+            (
+                429,
+                false,
+                ProviderError::RateLimited {
+                    retry_after_s: None,
+                },
+            ),
+            (500, false, ProviderError::Unavailable),
+            (503, false, ProviderError::Overloaded),
         ] {
             for embed in [false, true] {
                 let s = MockServer::start().await;
@@ -3316,7 +3337,11 @@ mod tests {
                 } else {
                     text("hi")
                 };
-                assert!(a.call(&r).await.is_err());
+                assert_eq!(
+                    a.call(&r).await.unwrap_err(),
+                    want_err,
+                    "HTTP {status}, embeddings {embed}"
+                );
                 let worst = if embed {
                     embed_worst(&ledger, &["hi"])
                 } else {
@@ -3364,7 +3389,10 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(1),
         );
-        assert!(a.call(&embed_req(&["hi"])).await.is_err());
+        assert_eq!(
+            a.call(&embed_req(&["hi"])).await.unwrap_err(),
+            ProviderError::Network
+        );
         assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
     }
 
@@ -3403,7 +3431,10 @@ mod tests {
             Duration::from_millis(400),
             Duration::from_secs(30),
         );
-        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::Timeout
+        );
         assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
     }
 
@@ -3593,7 +3624,11 @@ mod tests {
             |b| b.no_proxy(),
         )
         .unwrap();
-        assert!(a.call(&text("hi")).await.is_err(), "no TLS server listens");
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::Network,
+            "no TLS server listens"
+        );
         assert!(
             accepted.load(Ordering::SeqCst) >= 1,
             "`localhost` was resolved and connected to"
@@ -3645,6 +3680,9 @@ mod tests {
     }
 
     /// What the resolver itself says about a name, without connecting anywhere (so private, non-loopback answers can be tried).
+    /// What the resolver says for a name whose answer is not all inside the class it was built for.
+    const OUT_OF_CLASS: &str = "the name does not resolve to an address in the provider's locality";
+
     async fn resolved(
         class: AddrClass,
         name: &str,
@@ -3688,10 +3726,9 @@ mod tests {
             &[],
         ] {
             let ips: &'static [&'static str] = Box::leak(ips.to_vec().into_boxed_slice());
-            assert!(
-                resolved(AddrClass::Loopback, "localhost.", ips)
-                    .await
-                    .is_err(),
+            assert_eq!(
+                resolved(AddrClass::Loopback, "localhost.", ips).await,
+                Err(OUT_OF_CLASS.to_string()),
                 "{ips:?}"
             );
         }
@@ -3705,8 +3742,9 @@ mod tests {
             &[],
         ] {
             let ips: &'static [&'static str] = Box::leak(ips.to_vec().into_boxed_slice());
-            assert!(
-                resolved(AddrClass::Home, "nas.lan", ips).await.is_err(),
+            assert_eq!(
+                resolved(AddrClass::Home, "nas.lan", ips).await,
+                Err(OUT_OF_CLASS.to_string()),
                 "{ips:?}"
             );
         }
@@ -3768,7 +3806,11 @@ mod tests {
                 ProviderError::Unavailable,
                 "{host}: fails closed"
             );
-            assert!(a.list_models().await.is_err(), "{host}: listing too");
+            assert_eq!(
+                a.list_models().await.unwrap_err(),
+                ProviderError::Unavailable,
+                "{host}: listing too"
+            );
         }
         assert_eq!(
             s.received_requests().await.unwrap().len(),
@@ -3857,7 +3899,11 @@ mod tests {
             listing(&s, "/v1/models", 200, body.clone()).await;
             let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
             assert_eq!(a.list_models().await, Err(ProviderError::Other), "{body}");
-            assert!(a.discover_models("2026-12-02").await.is_err());
+            assert_eq!(
+                a.discover_models("2026-12-02").await.unwrap_err(),
+                ProviderError::Other,
+                "{body}"
+            );
             assert!(!a.health().await);
         }
         // not JSON at all
@@ -3897,6 +3943,167 @@ mod tests {
         listing(&s, "/v1/models", 200, fits).await;
         let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
         assert!(a.list_models().await.unwrap().is_empty());
+    }
+
+    /// The most a listing may hold, exactly: 4096 entries are accepted, 4097 are refused, on both listing endpoints. (The ids are short,
+    /// so 4096 of them fit under [`MAX_LISTING_BYTES`]: it is the entry count that is under test, not the byte cap.)
+    #[tokio::test]
+    async fn a_listing_of_exactly_the_entry_limit_is_accepted_and_one_more_is_refused() {
+        let entries = |n: usize, field: &str| -> Vec<Value> {
+            (0..n).map(|i| json!({ field: format!("m{i}") })).collect()
+        };
+        let s = MockServer::start().await;
+        listing(
+            &s,
+            "/v1/models",
+            200,
+            json!({"data": entries(MAX_LISTED_MODELS, "id")}),
+        )
+        .await;
+        listing(
+            &s,
+            "/api/tags",
+            200,
+            json!({"models": entries(MAX_LISTED_MODELS, "name")}),
+        )
+        .await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        let want: Vec<String> = (0..MAX_LISTED_MODELS).map(|i| format!("m{i}")).collect();
+        assert_eq!(a.list_models().await.unwrap(), want);
+        assert_eq!(a.list_ollama_models().await.unwrap(), want);
+        assert_eq!(a.discover_models("2026-12-09").await.unwrap().len(), 4096);
+
+        let s = MockServer::start().await;
+        listing(
+            &s,
+            "/v1/models",
+            200,
+            json!({"data": entries(MAX_LISTED_MODELS + 1, "id")}),
+        )
+        .await;
+        listing(
+            &s,
+            "/api/tags",
+            200,
+            json!({"models": entries(MAX_LISTED_MODELS + 1, "name")}),
+        )
+        .await;
+        let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+        assert_eq!(a.list_models().await, Err(ProviderError::Other));
+        assert_eq!(a.list_ollama_models().await, Err(ProviderError::Other));
+    }
+
+    /// The longest id, exactly: 256 bytes are accepted, 257 are refused, on both listing endpoints. The limit is in **bytes**, so a
+    /// 257-byte id of 129 characters is refused, which a count of characters would let through.
+    #[tokio::test]
+    async fn a_model_id_of_exactly_the_length_limit_is_accepted_and_one_more_byte_is_refused() {
+        assert_eq!(MAX_MODEL_ID_BYTES, 256);
+        let at_limit = [
+            "m".repeat(MAX_MODEL_ID_BYTES),
+            // 128 two-byte characters: 256 bytes
+            "\u{e9}".repeat(MAX_MODEL_ID_BYTES / 2),
+        ];
+        for id in &at_limit {
+            assert_eq!(id.len(), MAX_MODEL_ID_BYTES);
+            let s = MockServer::start().await;
+            listing(&s, "/v1/models", 200, json!({"data": [{"id": id}]})).await;
+            listing(&s, "/api/tags", 200, json!({"models": [{"name": id}]})).await;
+            let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+            assert_eq!(a.list_models().await.unwrap(), [id.as_str()]);
+            assert_eq!(a.list_ollama_models().await.unwrap(), [id.as_str()]);
+        }
+        let over = [
+            "m".repeat(MAX_MODEL_ID_BYTES + 1),
+            // 128 two-byte characters and one more byte: 129 characters, 257 bytes
+            format!("{}a", "\u{e9}".repeat(MAX_MODEL_ID_BYTES / 2)),
+        ];
+        for id in &over {
+            assert_eq!(id.len(), MAX_MODEL_ID_BYTES + 1);
+            let s = MockServer::start().await;
+            listing(&s, "/v1/models", 200, json!({"data": [{"id": id}]})).await;
+            listing(&s, "/api/tags", 200, json!({"models": [{"name": id}]})).await;
+            let a = OpenAiCompatAdapter::new(cfg(&s), None, None).unwrap();
+            assert_eq!(a.list_models().await, Err(ProviderError::Other));
+            assert_eq!(a.list_ollama_models().await, Err(ProviderError::Other));
+        }
+    }
+
+    /// A server that answers every request with `body` as a **chunked** reply (no length announced), in chunks of `chunk` bytes, so
+    /// only the running total in `read_capped` can enforce the cap. Returns `host:port`.
+    fn chunked_server_serving(body: Vec<u8>, chunk: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("local address").to_string();
+        std::thread::spawn(move || {
+            while let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 65536];
+                let _ = conn.read(&mut buf);
+                let head = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                // a refused reply makes the client hang up part way: the write errors are the expected end of it
+                let _ = conn.write_all(head);
+                for part in body.chunks(chunk) {
+                    let mut framed = format!("{:x}\r\n", part.len()).into_bytes();
+                    framed.extend_from_slice(part);
+                    framed.extend_from_slice(b"\r\n");
+                    if conn.write_all(&framed).is_err() {
+                        return;
+                    }
+                }
+                let _ = conn.write_all(b"0\r\n\r\n");
+            }
+        });
+        addr
+    }
+
+    /// A chunked reply of **valid JSON** is held to the cap by the running total alone: exactly `MAX_RESPONSE_BYTES` is read, one byte
+    /// more is `InvalidResponse`. The body is valid JSON either way (padded with trailing whitespace), so if the per-chunk check in
+    /// `read_capped` were removed, the over-cap reply would be read whole and parsed as an answer, and this test would fail.
+    #[tokio::test]
+    async fn a_chunked_reply_of_valid_json_is_read_up_to_the_cap_and_refused_one_byte_past_it() {
+        // a chunk size that does not divide the cap, so the last chunk is the one that crosses it
+        const CHUNK: usize = 10_000;
+        assert_ne!(MAX_RESPONSE_BYTES % CHUNK, 0);
+        let pad_to = |head: &str, bytes: usize| -> Vec<u8> {
+            assert!(head.len() <= bytes);
+            format!("{head}{}", " ".repeat(bytes - head.len())).into_bytes()
+        };
+        let chat = serde_json::to_string(&chat_ok("fits", "stop")).unwrap();
+        let embedding = r#"{"data":[{"embedding":[1.0]}]}"#;
+        let listing_head = r#"{"data":[{"id":"fits"}]}"#;
+        let adapter_for = |body: Vec<u8>| {
+            let mut c = OpenAiCompatConfig::ollama("m");
+            c.base_url = format!("http://{}", chunked_server_serving(body, CHUNK));
+            c.embedding_model = Some("e".into());
+            c.timeout = Duration::from_secs(20);
+            OpenAiCompatAdapter::new(c, None, None).unwrap()
+        };
+
+        // exactly the cap: read, parsed and answered
+        let a = adapter_for(pad_to(&chat, MAX_RESPONSE_BYTES));
+        assert_eq!(out(&a.call(&text("q")).await.unwrap()), "fits");
+        let a = adapter_for(pad_to(embedding, MAX_RESPONSE_BYTES));
+        let reply = a.call(&embed_req(&["q"])).await.unwrap();
+        match reply.output {
+            Output::Embeddings(e) => assert_eq!(e.vectors, [vec![1.0f32]]),
+            o => panic!("{o:?}"),
+        }
+        let a = adapter_for(pad_to(listing_head, MAX_LISTING_BYTES));
+        assert_eq!(a.list_models().await.unwrap(), ["fits"]);
+
+        // one byte past it: refused, as the class of an untrustworthy reply, never as a transport fault
+        let a = adapter_for(pad_to(&chat, MAX_RESPONSE_BYTES + 1));
+        assert_eq!(
+            a.call(&text("q")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        let a = adapter_for(pad_to(embedding, MAX_RESPONSE_BYTES + 1));
+        assert_eq!(
+            a.call(&embed_req(&["q"])).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        // a listing over the cap is `Other`, like every refused listing
+        let a = adapter_for(pad_to(listing_head, MAX_LISTING_BYTES + 1));
+        assert_eq!(a.list_models().await, Err(ProviderError::Other));
     }
 
     /// A server that answers with a chunked body (no length announced) that never stops: only the running total can cut it off.
@@ -3952,9 +4159,14 @@ mod tests {
                     c.locality = locality;
                     OpenAiCompatAdapter::new(c, None, None).unwrap()
                 };
-                assert!(a.list_models().await.is_err(), "{status} {locality:?}");
-                assert!(
-                    a.list_ollama_models().await.is_err(),
+                assert_eq!(
+                    a.list_models().await,
+                    Err(ProviderError::Other),
+                    "{status} {locality:?}"
+                );
+                assert_eq!(
+                    a.list_ollama_models().await,
+                    Err(ProviderError::Other),
                     "{status} {locality:?}"
                 );
                 assert_eq!(received(&redirector).await, 2);
@@ -4112,7 +4324,11 @@ mod tests {
             // a rule alone does not make the adapter send: it still refuses without the caller's opt-in
             let s = answering(chat_ok("leaked", "stop")).await;
             let (r, _) = run(local_for(&s, Locality::Device, model), explicit.clone()).await;
-            assert!(r.is_err(), "{model:?}");
+            assert_eq!(
+                r.as_ref().err().map(|e| e.to_string()),
+                Some("Remote backend 'chain' request failed: egress_refused".to_string()),
+                "{model:?}: {r:?}"
+            );
             assert_eq!(s.received_requests().await.unwrap().len(), 0, "{model:?}");
         }
         // the rule AND the opt-in: sent, and recorded as a remote hop under that rule
@@ -4132,7 +4348,11 @@ mod tests {
         // the opt-in alone, with the default policy, is still denied by the policy
         let s = answering(chat_ok("leaked", "stop")).await;
         let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud").allow_remote_proxied_models();
-        assert!(run(a, Policy::default()).await.0.is_err());
+        let (r, _) = run(a, Policy::default()).await;
+        assert!(
+            matches!(r, Err(crate::AiKitError::RequiresShareable { .. })),
+            "{r:?}"
+        );
         assert_eq!(s.received_requests().await.unwrap().len(), 0);
     }
 

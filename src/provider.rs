@@ -489,11 +489,10 @@ mod tests {
             rules: vec![Rule::allow("c", ProviderMatch::Id("claude".into()), &[])],
         };
         let sink = VecSink::default();
-        assert!(
-            run_chain(&chain(&[&ollama]), &other, &label(), &req(), &cfg(), &sink)
-                .await
-                .is_err()
-        );
+        let e = run_chain(&chain(&[&ollama]), &other, &label(), &req(), &cfg(), &sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AiKitError::RequiresShareable { .. }), "{e:?}");
         assert_eq!(ollama.calls(), 0);
     }
 
@@ -762,7 +761,10 @@ mod tests {
                             .any(|c| crate::egress::is_credentials_or_unreadable(c)));
                         assert!(r.is_ok());
                     } else {
-                        assert!(r.is_err(), "no call and no error");
+                        assert!(
+                            matches!(r, Err(AiKitError::RequiresShareable { .. })),
+                            "no call, so the policy refused it: {r:?}"
+                        );
                     }
                 }
             }
