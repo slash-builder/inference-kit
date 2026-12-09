@@ -10,6 +10,7 @@
 //! - a provider **error** moves to the next hop, which gets its own fresh decision;
 //! - the number of remote hops is capped ([`ChainConfig::max_remote_hops`]) because content already sent cannot be taken back;
 //! - an audit record is produced for every remote or denied request and never contains content;
+//! - a hop whose adapter refuses before sending ([`ProviderError::EgressRefused`]) is not a send: 0 bytes in the audit record, no remote-hop slot used;
 //! - a Device or Home provider serving a model its server only proxies elsewhere (an Ollama `:cloud` model, recognised by its name only) is decided as **SaaS**
 //!   ([`crate::egress::effective_locality`]): with no explicit allow rule it is denied and never called.
 //!
@@ -72,7 +73,8 @@ pub enum ProviderError {
     /// object, or missing (or mistyping) the fields that carry the answer. Never mapped to an empty answer.
     InvalidResponse,
     /// The request would send content out of the home through a provider declared local: the model is one a local server only
-    /// proxies to a remote service (see [`crate::egress::is_remote_proxied_model`]). Refused before anything is sent.
+    /// proxies to a remote service (see [`crate::egress::is_remote_proxied_model`]). Refused before anything is sent: [`run_chain_recorded`]
+    /// records it with 0 bytes sent and does not count it as a remote hop, and the planner does not count it against the provider's health.
     EgressRefused,
     /// Reasoning was switched off for this provider, but the reply carried reasoning anyway (a `reasoning_content` or `reasoning` field,
     /// a non-empty or unclosed `<think>` block at the start of the content, or a line holding only `</think>` with no opening tag before
@@ -122,6 +124,20 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// The model this adapter uses for requests of its kinds (recorded in the audit trail; the reply says what was actually served).
     fn model_id(&self) -> &str;
     async fn call(&self, req: &Request) -> Result<ProviderReply, ProviderError>;
+}
+
+/// The provider as the egress policy must see it: the declared [`ProviderInfo`] with its locality replaced by
+/// [`effective_locality`] for the model the adapter serves ([`ProviderAdapter::model_id`]). A Device or Home server that only proxies
+/// its model to a remote service (an Ollama `:cloud` model) is [`Locality::Saas`] here, whatever it declared.
+///
+/// This is the one place that decision is made. The planner (its local-only, egress and residency filters, the locality of a hop,
+/// the audit of what it refused) and the executor ([`run_chain_recorded`]) both call it, so they cannot disagree about where content goes.
+pub fn effective_info(adapter: &dyn ProviderAdapter) -> ProviderInfo {
+    let declared = adapter.info();
+    ProviderInfo {
+        locality: effective_locality(declared.locality, adapter.model_id()),
+        ..declared.clone()
+    }
 }
 
 /// How [`run_chain`] behaves.
@@ -183,19 +199,16 @@ pub async fn run_chain_recorded(
     let mut result: Option<ProviderReply> = None;
 
     for provider in chain {
-        let declared = provider.info();
-        if !declared.kinds.contains(&kind) {
+        // the policy is asked about where the content really goes: a Device or Home provider serving a model its server only proxies to
+        // a remote service is decided (and counted, and recorded) as SaaS, whatever the adapter declared; the planner uses the same helper
+        let effective = effective_info(provider.as_ref());
+        if !effective.kinds.contains(&kind) {
             continue;
         }
-        // the policy is asked about where the content really goes: a Device or Home provider serving a model its server only proxies to
-        // a remote service is decided (and counted, and recorded) as SaaS, whatever the adapter declared
-        let effective = ProviderInfo {
-            locality: effective_locality(declared.locality, provider.model_id()),
-            ..declared.clone()
-        };
         let info = &effective;
         any_capable = true;
         let n = attempts.len() as u32 + 1;
+        let mut took_remote_slot = false;
         let mk = |outcome: Outcome,
                   rules: Vec<(String, u32)>,
                   err: Option<&str>,
@@ -245,6 +258,7 @@ pub async fn run_chain_recorded(
                 continue;
             }
             remote_hops += 1;
+            took_remote_slot = true;
         }
 
         match provider.call(req).await {
@@ -259,6 +273,21 @@ pub async fn run_chain_recorded(
                 // any successful reply is final, a refusal or content-filter included: it is never retried elsewhere
                 result = Some(reply);
                 break;
+            }
+            Err(ProviderError::EgressRefused) => {
+                // the adapter refused before anything left: not a send, so no bytes are recorded and the hop does not use up one of
+                // the remote hops the cap keeps for content that really went out
+                if took_remote_slot {
+                    remote_hops -= 1;
+                }
+                attempts.push(mk(
+                    Outcome::ProviderError,
+                    rules,
+                    Some(ProviderError::EgressRefused.class()),
+                    0,
+                    0,
+                ));
+                last_error = Some(ProviderError::EgressRefused);
             }
             Err(e) => {
                 let outcome = if e == ProviderError::Timeout {
@@ -768,5 +797,106 @@ mod tests {
             }
         }
         assert!(called > 0, "the universe must include allowed cases");
+    }
+
+    #[test]
+    fn effective_info_is_the_declared_info_with_the_locality_of_where_the_model_really_runs() {
+        for (declared, model, want) in [
+            (Locality::Device, "llama3.2:3b", Locality::Device),
+            (Locality::Device, "kimi-alias:cloud", Locality::Saas),
+            (Locality::Home, "gpt-oss:120b-cloud", Locality::Saas),
+            (Locality::Saas, "llama3.2:3b", Locality::Saas),
+            (Locality::Unspecified, "llama3.2:3b", Locality::Unspecified),
+        ] {
+            let a = ScriptedProvider::with_model("ollama", declared, &[TEXT], model);
+            let info = effective_info(a.as_ref());
+            assert_eq!(info.locality, want, "{declared:?} {model}");
+            assert_eq!(info.provider_id, "ollama");
+            assert_eq!(info.kinds, a.info().kinds);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hop_the_adapter_refuses_before_sending_is_audited_with_zero_bytes_sent() {
+        let a = ScriptedProvider::new("claude", Locality::Saas, &[TEXT])
+            .then(vec![Err(ProviderError::EgressRefused)]);
+        let sink = VecSink::default();
+        let (result, rec) = run_chain_recorded(
+            &chain(&[&a]),
+            &allow_all(1),
+            &label(),
+            &req(),
+            &cfg(),
+            &sink,
+        )
+        .await;
+        assert!(result.is_err());
+        let hop = &rec.attempts[0];
+        assert_eq!(hop.error_class.as_deref(), Some("egress_refused"));
+        assert!(req().payload_bytes() > 0);
+        assert_eq!(hop.bytes_sent, 0, "nothing was sent, so none is recorded");
+        assert_eq!(hop.bytes_received, 0);
+        // any other failure is still recorded as a send of the whole payload
+        let b = ScriptedProvider::new("gemini", Locality::Saas, &[TEXT])
+            .then(vec![Err(ProviderError::Overloaded)]);
+        let (_, rec) = run_chain_recorded(
+            &chain(&[&b]),
+            &allow_all(1),
+            &label(),
+            &req(),
+            &cfg(),
+            &sink,
+        )
+        .await;
+        assert_eq!(rec.attempts[0].bytes_sent, req().payload_bytes() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_refused_hop_does_not_use_up_a_remote_hop_slot() {
+        let refuse = |id: &str| {
+            ScriptedProvider::new(id, Locality::Saas, &[TEXT])
+                .then(vec![Err(ProviderError::EgressRefused)])
+        };
+        let (a, b) = (refuse("a"), refuse("b"));
+        let c = ScriptedProvider::new("c", Locality::Saas, &[TEXT]);
+        let sink = VecSink::default();
+        // the default cap is 2 remote hops: two refusals sent nothing, so a third provider still gets its turn
+        let (reply, rec) = run_chain(
+            &chain(&[&a, &b, &c]),
+            &allow_all(1),
+            &label(),
+            &req(),
+            &cfg(),
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(text_of(&reply), "ok");
+        assert_eq!((a.calls(), b.calls(), c.calls()), (1, 1, 1));
+        assert!(rec
+            .attempts
+            .iter()
+            .all(|a| a.error_class.as_deref() != Some("remote_hop_limit")));
+        // the cap still holds for hops that really sent: a refusal, then two sends that fail, then a third that is held back
+        let refused = ScriptedProvider::new("d", Locality::Saas, &[TEXT])
+            .then(vec![Err(ProviderError::EgressRefused)]);
+        let sent = |id: &str| {
+            ScriptedProvider::new(id, Locality::Saas, &[TEXT])
+                .then(vec![Err(ProviderError::Overloaded)])
+        };
+        let (e, f, g) = (sent("e"), sent("f"), sent("g"));
+        let _ = run_chain(
+            &chain(&[&refused, &e, &f, &g]),
+            &allow_all(1),
+            &label(),
+            &req(),
+            &cfg(),
+            &sink,
+        )
+        .await;
+        assert_eq!(
+            (refused.calls(), e.calls(), f.calls(), g.calls()),
+            (1, 1, 1, 0)
+        );
     }
 }
