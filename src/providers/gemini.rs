@@ -2,7 +2,7 @@
 //!
 //! What it does (each point is a wiremock test):
 //! - the key is read from the [`CredentialSource`] **on every call** and sent as `x-goog-api-key`; a missing credential means no adapter;
-//! - before sending it **reserves the worst-case cost in the [`Ledger`]**; if that does not fit, nothing is sent;
+//! - before sending it **reserves the worst-case cost in the [`Ledger`](crate::budget::Ledger)**; if that does not fit, nothing is sent;
 //! - a **blocked or filtered answer** (a candidate `finishReason` of `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, ...,
 //!   or a `promptFeedback.blockReason` with no candidate) is a *result*, [`FinishReason::ContentFilter`], and never causes a second hop;
 //! - **thinking tokens are billed as output** (`thoughtsTokenCount` is added to the output count) and cached tokens are priced as cache reads;

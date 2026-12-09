@@ -1,6 +1,6 @@
 //! Hybrid routing for **any kind of request**: [`MultiHybridService`].
 //!
-//! [`crate::HybridInferenceService`] is the text-only façade (two [`InferenceService`]s). This is the general
+//! [`crate::HybridInferenceService`] is the text-only façade (two [`InferenceService`](crate::InferenceService)s). This is the general
 //! one: each tier is a list of [`RequestService`] backends, a request can be text, image generation, image
 //! understanding, embeddings or speech, and the [`Router`] picks a tier from *which tiers have the request kind*
 //! before it looks at privacy, fit, policy and verification (the same rules as the text path, in the same order).
