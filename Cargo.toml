@@ -8,9 +8,6 @@ repository = "https://github.com/slash-builder/ai-kit"
 license = "Apache-2.0"
 keywords = ["inference", "llm", "household", "hearth", "kit"]
 categories = ["machine-learning", "command-line-utilities"]
-# CI scratch that lands in the workspace (see .gitignore). `cargo publish --allow-dirty` would otherwise package it,
-# and `.cargo/` holds registry credentials during Publish.
-exclude = ["/.cargo/", "/target-*/"]
 
 # Allow-list of what may ever be packaged. With `include` set, anything not matched
 # here stays out of the .crate, so a stray local file (a .cargo/ directory holding

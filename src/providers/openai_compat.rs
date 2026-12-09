@@ -2106,6 +2106,68 @@ mod tests {
         assert_eq!(ledger.spent(), chat_worst());
     }
 
+    /// A 200 that parses as an object but has the wrong shape is still a 200: it is settled from its `usage` when it carries one (and at
+    /// the reserved worst case when it does not), and the call fails with `InvalidResponse`. Only an over-cap or unparseable 200 is
+    /// charged at the worst case regardless. This pins the documented behaviour; it is not a guard against a lying server.
+    #[tokio::test]
+    async fn a_wrong_shape_200_that_carries_usage_is_settled_from_that_usage() {
+        let s = MockServer::start().await;
+        serve(
+            &s,
+            200,
+            json!({"model":"m","usage":{"prompt_tokens":7,"completion_tokens":3}}),
+        )
+        .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        let from_usage = PAID.cost(&Usage {
+            input_tokens: 7,
+            output_tokens: 3,
+            ..Usage::default()
+        });
+        assert_ne!(from_usage, chat_worst(), "premise: the two charges differ");
+        assert_eq!(ledger.spent(), from_usage);
+
+        // the same for embeddings: a reply with usage and no vectors
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data":"nope","usage":{"prompt_tokens":5}})),
+            )
+            .mount(&s)
+            .await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            a.call(&embed_req(&["a"])).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(
+            ledger.spent(),
+            PAID.cost(&Usage {
+                input_tokens: 5,
+                ..Usage::default()
+            })
+        );
+
+        // without usage it is the worst case
+        let s = MockServer::start().await;
+        serve(&s, 200, json!({"model":"m"})).await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), chat_worst());
+    }
+
     /// The token counts are the server's. Before the cost saturated, `u64::MAX` of each wrapped the cost to a few micro-dollars in a
     /// release build (spent 3 against a reservation of 101) and panicked in a debug build.
     #[tokio::test]
