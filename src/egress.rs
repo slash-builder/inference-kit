@@ -14,8 +14,8 @@
 //! - **Unlabelled is private.** A label with no classes or no subjects, or an unspecified provider locality, is treated as the
 //!   most restrictive case: nothing remote.
 //! - **`credentials` never leaves the home**, whatever the rules say. The whole family is held back: a class name with a
-//!   `credentials` segment (`credentials`, `credentials.wifi`, `credentials/api`, `credentials:x`, `credentials-`, `wifi/credentials`)
-//!   in any spelling of case or edge whitespace. Not covered, because the class vocabulary has no such name: `credential`, `secrets`.
+//!   `credentials` segment (`credentials`, `credentials.wifi`, `credentials/api`, `credentials:x`, `credentials-`, `wifi/credentials`,
+//!   `/credentials`) in any spelling of case or edge whitespace. Not covered, because the class vocabulary has no such name: `credential`, `secrets`.
 //! - **One canonical name.** Every comparison of a class name, a person's subject id or a provider id (the label against the rules,
 //!   a rule against a label, the credentials check) is made on one canonical form, built by [`canonical_name`] inside
 //!   [`Policy::decide`], the single place a label meets the rules (so labels and rules that were deserialised or built by hand are
@@ -34,8 +34,12 @@
 //!   whoever assigns labels.
 //! - **A deny covers the names under it; an allow is exact.** Class names have segments, split on `. : / - _`. A deny for class `X`
 //!   covers `X` and every class whose segments start with `X`'s segments (`health` covers `health.records`, `health/labs`,
-//!   `health-labs`, `health_labs`; it does not cover `healthcare`). An allow for `X` covers exactly `X`'s canonical name and nothing
-//!   under it, so a more specific class is never allowed by accident and a deny can never make an allow broader.
+//!   `health-labs`, `health_labs`; it does not cover `healthcare`). Empty segments are ignored on both sides, so a leading, trailing
+//!   or doubled separator cannot step around a deny: a deny for `health/` or `health.` covers `health` and `health.records`, and a deny
+//!   for `health` covers `/health` and `.health.records`. A deny made only of separators (`.`, `/`) has no segment and covers every
+//!   class (fail closed). An allow for `X` covers exactly `X`'s canonical name and nothing under it or spelled differently (an allow
+//!   for `health` does not cover `health.` or `/health`), so a more specific class is never allowed by accident and a deny can never
+//!   make an allow broader.
 //! - **Minors.** A subject whose age band is `minor` or `unknown` is covered only by an allow rule that sets `include_minors`.
 //!   (A deny matches them regardless.)
 //! - **Combining labels** (a multi-turn context, a tool result) is a union of classes and subjects, never a collapse to one value.
@@ -74,12 +78,17 @@ fn is_credentials_family(canonical: &str) -> bool {
     segments(canonical).any(|seg| seg == CREDENTIALS_CLASS)
 }
 
-/// The segments of a canonical name (`health/labs` is `health`, `labs`).
+/// The non-empty segments of a canonical name (`health/labs` is `health`, `labs`). Empty segments are dropped: a leading, trailing or
+/// doubled separator (`/health`, `health.`, `health//labs`) adds no segment, so it cannot shift the positions a deny compares.
 fn segments(canonical: &str) -> impl Iterator<Item = &str> {
-    canonical.split(['.', ':', '/', '-', '_'])
+    canonical
+        .split(['.', ':', '/', '-', '_'])
+        .filter(|seg| !seg.is_empty())
 }
 
-/// True if `name` is `prefix` or lies under it: its segments start with the segments of `prefix`. Both are canonical.
+/// True if `name` is `prefix` or lies under it: its non-empty segments start with the non-empty segments of `prefix`. Both are
+/// canonical. A `prefix` with no segment at all (a name made only of separators, such as `.` or `/`) is under nothing more specific,
+/// so it covers every name: a deny that names nothing readable denies everything (fail closed).
 fn is_under(name: &str, prefix: &str) -> bool {
     let mut name = segments(name);
     segments(prefix).all(|p| name.next() == Some(p))
@@ -1369,6 +1378,70 @@ mod tests {
             &lbl(&["health"], &[alice()]),
             &saas("claude")
         )));
+    }
+
+    /// Empty segments (a leading, trailing or doubled separator) are ignored on both sides of a deny, so they cannot be used to step
+    /// around it. Each case was an Allow when empty segments were compared by position.
+    #[test]
+    fn a_deny_is_not_escaped_with_empty_segments() {
+        for (rule, class) in [
+            ("health/", "health"),
+            ("health.", "health.records"),
+            ("health", "/health"),
+            ("health", ".health.records"),
+            ("health", "health//labs"),
+            ("health..labs", "health.labs.2024"),
+        ] {
+            let policy = deny_policy(Rule::deny("d", ProviderMatch::Any, &[rule]));
+            assert_eq!(
+                reason_of(&decide(
+                    &policy,
+                    &lbl(&[class], &[alice()]),
+                    &saas("claude")
+                )),
+                Some(DenyReason::RuleDenies),
+                "a deny for {rule:?} must cover {class:?}"
+            );
+        }
+        // still segment-wise, not a string prefix
+        let policy = deny_policy(Rule::deny("d", ProviderMatch::Any, &["health/"]));
+        assert!(allowed(&decide(
+            &policy,
+            &lbl(&["healthcare"], &[alice()]),
+            &saas("claude")
+        )));
+        // a deny that is only separators names no segment: it covers everything (fail closed)
+        for rule in [".", "/", "-_:"] {
+            let policy = deny_policy(Rule::deny("d", ProviderMatch::Any, &[rule]));
+            assert!(
+                !allowed(&decide(
+                    &policy,
+                    &lbl(&["notes"], &[alice()]),
+                    &saas("claude")
+                )),
+                "{rule:?}"
+            );
+        }
+        // the credentials family reads segments the same way
+        for c in [
+            "/credentials",
+            ".credentials.",
+            "wifi//credentials",
+            "credentials/",
+        ] {
+            assert!(is_credentials_or_unreadable(c), "{c:?}");
+        }
+        // an allow stays exact: a spelling with an extra separator is a different name
+        let allow = Policy {
+            version: 1,
+            rules: vec![Rule::allow("a", ProviderMatch::Any, &["health"])],
+        };
+        for other in ["health.", "/health", "health//"] {
+            assert!(
+                !allowed(&decide(&allow, &lbl(&[other], &[alice()]), &saas("claude"))),
+                "{other:?} is not exactly health"
+            );
+        }
     }
 
     /// An allow is exact: allowing `health` does not allow anything under it, so a deny covering more names can never leave an allow
