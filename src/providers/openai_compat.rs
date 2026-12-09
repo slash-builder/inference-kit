@@ -578,17 +578,20 @@ impl OpenAiCompatAdapter {
         let resp = rb.send().await.map_err(|e| self.transport(e))?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let bytes = read_capped(resp, MAX_LISTING_BYTES)
-            .await
-            .map_err(|e| self.transport(e))?;
+        let read = read_capped(resp, MAX_LISTING_BYTES).await;
         if status != 200 {
-            // an oversized error body is not read; the status alone classifies it
-            let body = bytes
+            // an oversized error body is not read, and one that breaks while it is read is not a network fault: the status alone
+            // classifies it
+            let body = read
+                .ok()
+                .flatten()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or(Value::Null);
             return Err(classify(status, retry, &body));
         }
-        let bytes = bytes.ok_or(ProviderError::Other)?;
+        let bytes = read
+            .map_err(|e| self.transport(e))?
+            .ok_or(ProviderError::Other)?;
         serde_json::from_slice(&bytes).map_err(|_| ProviderError::Other)
     }
 
@@ -622,21 +625,23 @@ impl OpenAiCompatAdapter {
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
         // never more than the cap in memory, announced length or not
-        let bytes = read_capped(resp, MAX_RESPONSE_BYTES)
-            .await
-            .map_err(transport_failure)?;
+        let read = read_capped(resp, MAX_RESPONSE_BYTES).await;
         if status != 200 {
             // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished; an
-            // oversized or unreadable error body is not read, the status alone classifies it
-            let parsed = bytes
-                .as_deref()
-                .and_then(|b| serde_json::from_slice(b).ok())
+            // oversized error body, or one that breaks while it is read, is not read: the status alone classifies it and decides the
+            // charge (only a 200 whose body breaks is charged as possibly billed)
+            let parsed = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or(Value::Null);
             return Err(PostFailure {
                 err: classify(status, retry, &parsed),
                 maybe_billed: super::status_may_have_been_billed(status),
             });
         }
+        // a 200 whose body breaks while it is read may have been billed
+        let bytes = read.map_err(transport_failure)?;
         // a 200 was answered, so it may have been billed; one that is too large, not JSON or not an object is not an answer
         let invalid = PostFailure {
             err: ProviderError::InvalidResponse,
@@ -2804,6 +2809,51 @@ mod tests {
         );
         assert!(a.call(&embed_req(&["hi"])).await.is_err());
         assert_eq!(ledger.spent(), embed_worst(&ledger, &["hi"]));
+    }
+
+    /// An error status whose body breaks while it is read is classified and charged by its status, as if the body were empty. Before,
+    /// it was a `Network` error charged at the worst case: a 401 cut off mid-body cost a reservation.
+    #[tokio::test]
+    async fn an_error_status_whose_body_breaks_is_classified_and_charged_by_its_status() {
+        use super::super::test_support::truncated_reply_server_with_status;
+        for (status, want, charged) in [
+            (401u16, ProviderError::Auth, false),
+            (502, ProviderError::Unavailable, true),
+        ] {
+            let base = format!("http://{}", truncated_reply_server_with_status(status));
+            for embed in [false, true] {
+                let ledger = Arc::new(Ledger::new(10_000_000));
+                let a = saas_at(
+                    &base,
+                    key_source(),
+                    &ledger,
+                    Duration::from_secs(5),
+                    Duration::from_secs(1),
+                );
+                let (req, worst) = if embed {
+                    (embed_req(&["hi"]), embed_worst(&ledger, &["hi"]))
+                } else {
+                    (text("hi"), chat_worst())
+                };
+                assert_eq!(a.call(&req).await.unwrap_err(), want, "{status} {embed}");
+                assert_eq!(
+                    ledger.spent(),
+                    if charged { worst } else { 0 },
+                    "{status} {embed}: the status rule decides the charge"
+                );
+                assert_eq!(ledger.available(), 10_000_000 - ledger.spent());
+            }
+            // a listing is never charged, and is classified the same way
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = saas_at(
+                &base,
+                key_source(),
+                &ledger,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(a.list_models().await.unwrap_err(), want, "{status} listing");
+        }
     }
 
     #[tokio::test]

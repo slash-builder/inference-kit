@@ -183,8 +183,13 @@ impl GeminiAdapter {
             .map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let body: Value = serde_json::from_str(&resp.text().await.map_err(transport_error)?)
-            .unwrap_or(Value::Null);
+        let text = match resp.text().await {
+            Ok(t) => t,
+            // an error status whose body breaks is classified by its status alone
+            Err(_) if status != 200 => String::new(),
+            Err(e) => return Err(transport_error(e)),
+        };
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status != 200 {
             return Err(classify(status, retry, &body));
         }
@@ -212,7 +217,13 @@ impl GeminiAdapter {
             .map_err(transport_failure)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = resp.text().await.map_err(transport_failure)?;
+        let text = match resp.text().await {
+            Ok(t) => t,
+            // an error status whose body breaks is classified and charged by its status alone (below), not as a network fault; only a
+            // 200 whose body breaks is charged as possibly billed
+            Err(_) if status != 200 => String::new(),
+            Err(e) => return Err(transport_failure(e)),
+        };
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status != 200 {
             // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished
@@ -1398,6 +1409,53 @@ mod tests {
             ledger.spent() > 0,
             "an embedding whose reply broke is charged too"
         );
+    }
+
+    /// An error status whose body breaks while it is read is classified and charged by its status, as if the body were empty (it was
+    /// a `Network` error charged at the worst case).
+    #[tokio::test]
+    async fn an_error_status_whose_body_breaks_is_classified_and_charged_by_its_status() {
+        use super::super::test_support::truncated_reply_server_with_status;
+        for (status, want, charged) in [
+            (401u16, ProviderError::Auth, false),
+            (502, ProviderError::Unavailable, true),
+        ] {
+            let base = format!("http://{}", truncated_reply_server_with_status(status));
+            for embed in [false, true] {
+                let ledger = Arc::new(Ledger::new(10_000_000));
+                let a = gemini_at(
+                    &base,
+                    key_source(),
+                    &ledger,
+                    Duration::from_secs(5),
+                    Duration::from_secs(1),
+                );
+                let req = if embed { embed_req(&["a"]) } else { text("hi") };
+                assert_eq!(a.call(&req).await.unwrap_err(), want, "{status} {embed}");
+                if charged {
+                    assert!(ledger.spent() > 0, "{status} {embed}");
+                } else {
+                    assert_eq!(
+                        (ledger.spent(), ledger.available()),
+                        (0, 10_000_000),
+                        "{status} {embed}: released"
+                    );
+                }
+            }
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = gemini_at(
+                &base,
+                key_source(),
+                &ledger,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(
+                a.discover_models("2026-01-01").await.unwrap_err(),
+                want,
+                "{status} listing"
+            );
+        }
     }
 
     #[tokio::test]

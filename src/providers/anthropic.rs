@@ -160,7 +160,12 @@ impl AnthropicAdapter {
             .map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry_after = retry_after(resp.headers());
-        let text = resp.text().await.map_err(transport_error)?;
+        let text = match resp.text().await {
+            Ok(t) => t,
+            // an error status whose body breaks is classified by its status alone
+            Err(_) if status != 200 => String::new(),
+            Err(e) => return Err(transport_error(e)),
+        };
         let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status != 200 {
             return Err(classify(status, retry_after, &body));
@@ -321,8 +326,10 @@ impl ProviderAdapter for AnthropicAdapter {
         let retry = retry_after(resp.headers());
         let text = match resp.text().await {
             Ok(t) => t,
+            // an error status whose body breaks is classified and charged by its status alone (below), not as a network fault
+            Err(_) if status != 200 => String::new(),
             Err(e) => {
-                // the request was accepted and the reply broke: the vendor may have billed it
+                // a 200 was accepted and its reply broke: the vendor may have billed it
                 if may_have_been_billed(&e) {
                     self.ledger.settle_reserved(reservation);
                 } else {
@@ -1114,6 +1121,42 @@ mod tests {
             worst_for_hi(),
             "the request was accepted: it may have been billed"
         );
+    }
+
+    /// An error status whose body breaks while it is read is classified and charged by its status, as if the body were empty (it was
+    /// a `Network` error charged at the worst case).
+    #[tokio::test]
+    async fn an_error_status_whose_body_breaks_is_classified_and_charged_by_its_status() {
+        use super::super::test_support::truncated_reply_server_with_status;
+        for (status, want, charged) in [
+            (401u16, ProviderError::Auth, false),
+            (502, ProviderError::Unavailable, true),
+        ] {
+            let base = format!("http://{}", truncated_reply_server_with_status(status));
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = adapter_at(
+                &base,
+                key_source(),
+                &ledger,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(a.call(&req("hi")).await.unwrap_err(), want, "{status}");
+            assert_eq!(
+                (ledger.spent(), ledger.available()),
+                if charged {
+                    (worst_for_hi(), 10_000_000 - worst_for_hi())
+                } else {
+                    (0, 10_000_000)
+                },
+                "{status}: the status rule decides the charge"
+            );
+            assert_eq!(
+                a.discover_models("2026-01-01").await.unwrap_err(),
+                want,
+                "{status} listing"
+            );
+        }
     }
 
     #[tokio::test]

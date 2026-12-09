@@ -226,6 +226,11 @@ pub(crate) mod test_support {
     /// A server that sends the status line and headers of a 200 reply promising a long body, sends one byte of it and closes. The request
     /// was accepted and read, then the reply broke: reading the body fails. Returns `host:port`.
     pub(crate) fn truncated_reply_server() -> String {
+        truncated_reply_server_with_status(200)
+    }
+
+    /// [`truncated_reply_server`] with another status: the status line and headers arrive whole, the body is cut off.
+    pub(crate) fn truncated_reply_server_with_status(status: u16) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
         let addr = listener.local_addr().expect("local address").to_string();
@@ -235,7 +240,10 @@ pub(crate) mod test_support {
                 // enough of the request to have been "received" (the small test bodies arrive with the headers)
                 let _ = conn.read(&mut buf);
                 let _ = conn.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{",
+                    format!(
+                        "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{{"
+                    )
+                    .as_bytes(),
                 );
                 let _ = conn.flush();
                 // closing here ends the body early
