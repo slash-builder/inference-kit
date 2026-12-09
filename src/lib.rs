@@ -82,6 +82,13 @@ pub mod provider;
 ))]
 pub mod providers;
 pub mod registry;
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-openai-compat",
+    feature = "provider-gemini",
+    feature = "claude-proxy"
+))]
+mod remote_url;
 pub mod routed;
 pub mod router;
 #[cfg(any(
