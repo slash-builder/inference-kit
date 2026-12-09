@@ -46,6 +46,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::{check_remote_scheme, check_shape, host_of, parse_base};
 pub use super::{Budget, ConfigError};
 
 #[derive(Debug, Clone)]
@@ -144,40 +145,6 @@ impl fmt::Debug for OpenAiCompatAdapter {
 struct PostFailure {
     err: ProviderError,
     maybe_billed: bool,
-}
-
-/// Parse the base URL **once**, with the parser that connects (WHATWG, via `reqwest::Url`). Everything after this reads the parsed `Url`:
-/// the locality check, the shape check and every request URL (see [`OpenAiCompatAdapter::url`]). A hand-written splitter disagrees with the
-/// connecting parser on `#`, `?` and `\\`, and a disagreement is a way to make a remote host pass as loopback; so is parsing the string a
-/// second time when a request is built.
-fn parse_base(base_url: &str) -> Result<reqwest::Url, ConfigError> {
-    reqwest::Url::parse(base_url).map_err(|_| ConfigError::BadUrl)
-}
-
-/// The host of a parsed base URL, lower-cased, with no brackets around an IPv6 literal. The parser has already normalised numeric hosts
-/// (`127.1`, `2130706433`, `0x7f.1`) to dotted-quad form, decoded percent-escapes and mapped IDN names to their ASCII form.
-fn host_of(u: &reqwest::Url) -> Result<String, ConfigError> {
-    let host = u.host_str().ok_or(ConfigError::BadUrl)?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    Ok(host.to_ascii_lowercase())
-}
-
-/// Only http(s), and no user-info, query or fragment: none has a use in a base URL, and each is a way to confuse a reader of the URL about
-/// where the request goes.
-fn check_shape(u: &reqwest::Url) -> Result<(), ConfigError> {
-    let plain = matches!(u.scheme(), "http" | "https")
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.query().is_none()
-        && u.fragment().is_none();
-    if plain {
-        Ok(())
-    } else {
-        Err(ConfigError::BadUrl)
-    }
 }
 
 /// More bytes per token than any ordinary text has (English prose is about 4, code about 3, CJK 2 to 3). A prompt with fewer bytes than
@@ -397,6 +364,8 @@ impl OpenAiCompatAdapter {
         }
         // after the locality check, so a host hidden behind user-info is reported as the wrong place, not just as a malformed URL
         check_shape(&base)?;
+        // a provider that leaves the home is reached over https (plain http only on a loopback IP literal)
+        check_remote_scheme(&base, cfg.locality)?;
         if let (Some(name), Some(c)) = (&cfg.credential_name, &creds) {
             c.get(name)
                 .map_err(|_| ConfigError::CredentialUnavailable)?;
@@ -2241,6 +2210,58 @@ mod tests {
         )
     }
 
+    fn remote_at(url: &str, locality: Locality) -> Result<OpenAiCompatAdapter, ConfigError> {
+        let mut c = OpenAiCompatConfig::ollama("m");
+        c.base_url = url.into();
+        c.locality = locality;
+        c.credential_name = Some("key".into());
+        OpenAiCompatAdapter::new(
+            c,
+            Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
+            Some(Budget {
+                ledger: Arc::new(Ledger::new(1_000_000)),
+                pricing: PAID,
+            }),
+        )
+    }
+
+    /// A provider that leaves the home must be https: plain http would hand the credential and the content to anyone on the path. The one
+    /// exception is a loopback IP literal (the bytes never leave the machine: tests, a local gateway). Device and Home may use http.
+    #[test]
+    fn a_provider_that_leaves_the_home_must_use_https_except_on_a_loopback_ip_literal() {
+        for locality in [Locality::Saas, Locality::Unspecified] {
+            for url in [
+                "http://api.example.com",
+                "http://api.example.com:443/v1",
+                "http://8.8.8.8",
+                "http://192.168.0.10:11434",
+                // a loopback name is resolved, so it is not visible in the URL that it stays on this machine
+                "http://localhost:8080",
+                // fail closed on the mapped spelling; write 127.0.0.1
+                "http://[::ffff:127.0.0.1]:8080",
+            ] {
+                assert_eq!(
+                    remote_at(url, locality).err(),
+                    Some(ConfigError::BadUrl),
+                    "{locality:?} {url}"
+                );
+            }
+            for url in [
+                "https://api.example.com",
+                "https://api.example.com/v1/",
+                "https://localhost:8443",
+                "http://127.0.0.1:8080",
+                "http://127.1.2.3:8080",
+                "http://[::1]:8080",
+            ] {
+                assert!(remote_at(url, locality).is_ok(), "{locality:?} {url}");
+            }
+        }
+        // a local or household provider may use plain http (nothing leaves the home)
+        assert!(adapter_at("http://127.0.0.1:11434", Locality::Device).is_ok());
+        assert!(adapter_at("http://192.168.0.10:11434", Locality::Home).is_ok());
+    }
+
     #[test]
     fn a_remote_provider_whose_prices_cannot_cap_every_kind_it_offers_is_refused() {
         let no_input = Pricing {
@@ -2356,7 +2377,7 @@ mod tests {
         let ledger = Arc::new(Ledger::new(10_000_000));
         let mut c = cfg(&s);
         c.locality = Locality::Saas;
-        c.base_url = format!("http://{addr}");
+        c.base_url = format!("https://{addr}"); // the connect hangs before any TLS; a remote provider must be https
         c.credential_name = Some("key".into());
         c.timeout = Duration::from_secs(20);
         c.connect_timeout = Duration::from_millis(300);
@@ -2971,7 +2992,7 @@ mod tests {
         };
         let ledger = Arc::new(Ledger::new(10_000_000));
         let a = saas_at(
-            &format!("http://{addr}"),
+            &format!("https://{addr}"), // the connect hangs before any TLS; a remote provider must be https
             key_source(),
             &ledger,
             Duration::from_millis(400),
@@ -3136,15 +3157,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_remote_provider_resolves_names_normally() {
-        // the class resolver is for Device and Home only: a SaaS name is not subject to it
+        // the class resolver is for Device and Home only: a SaaS name is not subject to it. A remote provider must be https, and a
+        // name gets no plain-http exception, so the name points at a bare TCP listener: the connection it accepts proves the system
+        // resolver resolved `localhost` (the TLS handshake then fails, which is not what is tested here).
+        use std::sync::atomic::{AtomicUsize, Ordering};
         static T: &[(&str, &[&str])] = &[];
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let s = MockServer::start().await;
-        answers(&s).await;
-        let mut c = cfg(&s);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().expect("local address").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        std::thread::spawn(move || {
+            while let Ok((conn, _)) = listener.accept() {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(conn);
+            }
+        });
+        let mut c = OpenAiCompatConfig::ollama("test-model");
         c.locality = Locality::Saas;
         c.credential_name = Some("key".into());
-        c.base_url = format!("http://localhost:{}", s.address().port());
+        c.base_url = format!("https://localhost:{port}");
         let a = OpenAiCompatAdapter::build_with_lookup(
             c,
             Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
@@ -3156,9 +3188,13 @@ mod tests {
             |b| b.no_proxy(),
         )
         .unwrap();
-        assert!(a.call(&text("hi")).await.is_ok());
+        assert!(a.call(&text("hi")).await.is_err(), "no TLS server listens");
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 1,
+            "`localhost` was resolved and connected to"
+        );
         assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls.load(Ordering::SeqCst),
             0,
             "the fake lookup is not installed for a remote provider"
         );

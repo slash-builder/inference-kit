@@ -74,6 +74,8 @@ impl GeminiConfig {
 pub struct GeminiAdapter {
     info: ProviderInfo,
     cfg: GeminiConfig,
+    /// The base URL as parsed and checked once, when the adapter was built; requests are built from it.
+    base: reqwest::Url,
     creds: Arc<dyn CredentialSource>,
     budget: Budget,
     http: reqwest::Client,
@@ -89,8 +91,9 @@ impl fmt::Debug for GeminiAdapter {
 }
 
 impl GeminiAdapter {
-    /// Build the adapter. **Fails closed** if the credential cannot be loaded now, or if the prices cannot cap every kind of request the
-    /// adapter offers (text needs an input and an output rate; embeddings, when configured, need the input rate).
+    /// Build the adapter. **Fails closed** if the credential cannot be loaded now, if the prices cannot cap every kind of request the
+    /// adapter offers (text needs an input and an output rate; embeddings, when configured, need the input rate), or if the base URL is
+    /// malformed or not `https` (plain http only on a loopback IP literal, [`ConfigError::BadUrl`]).
     pub fn new(
         cfg: GeminiConfig,
         creds: Arc<dyn CredentialSource>,
@@ -111,6 +114,7 @@ impl GeminiAdapter {
             kinds.push(RequestKind::Embedding);
         }
         budget.validate(&kinds)?;
+        let base = super::remote_base(&cfg.base_url)?;
         creds
             .get(&cfg.credential_name)
             .map_err(|_| ConfigError::CredentialUnavailable)?;
@@ -124,6 +128,7 @@ impl GeminiAdapter {
                 kinds,
             },
             cfg,
+            base,
             creds,
             budget,
             http,
@@ -131,7 +136,7 @@ impl GeminiAdapter {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.cfg.base_url.trim_end_matches('/'), path)
+        super::endpoint(&self.base, path)
     }
 
     fn key(&self) -> Result<String, ProviderError> {
@@ -1236,6 +1241,49 @@ mod tests {
         );
     }
 
+    fn built_at(base: &str) -> Result<GeminiAdapter, ConfigError> {
+        let mut cfg = GeminiConfig::new("gemini-api-key", "gemini-test");
+        cfg.base_url = base.into();
+        GeminiAdapter::new(
+            cfg,
+            key_source(),
+            Budget {
+                ledger: Arc::new(Ledger::new(1)),
+                pricing: PRICING,
+            },
+        )
+    }
+
+    /// The base URL is parsed and checked once, like the OpenAI-compatible adapter's: it must be https (plain http only on a loopback
+    /// IP literal), with no user-info, query or fragment. It was concatenated unchecked before.
+    #[test]
+    fn the_base_url_must_be_https_and_well_formed() {
+        for url in [
+            "http://api.example.com",
+            "http://localhost:8080",
+            "https://user:pw@api.example.com",
+            "https://api.example.com/?k=v",
+            "https://api.example.com/#f",
+            "ftp://api.example.com",
+            "not a url",
+        ] {
+            assert_eq!(built_at(url).err(), Some(ConfigError::BadUrl), "{url}");
+        }
+        for url in [
+            "https://generativelanguage.googleapis.com",
+            "https://gateway.example.com/gemini/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(built_at(url).is_ok(), "{url}");
+        }
+        let a = built_at("https://Gateway.example.com/gemini/").unwrap();
+        assert_eq!(
+            a.url("/v1beta/models/gemini-test:generateContent"),
+            "https://gateway.example.com/gemini/v1beta/models/gemini-test:generateContent"
+        );
+    }
+
     #[tokio::test]
     async fn a_connect_timeout_is_a_request_never_sent_and_is_released_at_no_charge() {
         let Some(addr) = super::super::test_support::blackholed_addr() else {
@@ -1243,7 +1291,7 @@ mod tests {
         };
         let ledger = Arc::new(Ledger::new(10_000_000));
         let mut cfg = GeminiConfig::new("gemini-api-key", "gemini-test");
-        cfg.base_url = format!("http://{addr}");
+        cfg.base_url = format!("https://{addr}"); // the connect hangs before any TLS; a remote provider must be https
         cfg.timeout = Duration::from_secs(20);
         cfg.connect_timeout = Duration::from_millis(300);
         let a = GeminiAdapter::build(
@@ -1508,7 +1556,7 @@ mod tests {
         };
         let ledger = Arc::new(Ledger::new(10_000_000));
         let a = gemini_at(
-            &format!("http://{addr}"),
+            &format!("https://{addr}"), // the connect hangs before any TLS; a remote provider must be https
             key_source(),
             &ledger,
             Duration::from_millis(400),

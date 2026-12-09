@@ -66,6 +66,8 @@ impl AnthropicConfig {
 pub struct AnthropicAdapter {
     info: ProviderInfo,
     cfg: AnthropicConfig,
+    /// The base URL as parsed and checked once, when the adapter was built; requests are built from it.
+    base: reqwest::Url,
     creds: Arc<dyn CredentialSource>,
     ledger: Arc<Ledger>,
     http: reqwest::Client,
@@ -82,8 +84,9 @@ impl fmt::Debug for AnthropicAdapter {
 }
 
 impl AnthropicAdapter {
-    /// Build the adapter. **Fails closed**: if the credential cannot be loaded now, or the input or output price is zero (a ledger could
-    /// never cap such a call), no adapter exists.
+    /// Build the adapter. **Fails closed**: if the credential cannot be loaded now, the input or output price is zero (a ledger could
+    /// never cap such a call), or the base URL is malformed or not `https` (plain http only on a loopback IP literal,
+    /// [`ConfigError::BadUrl`]), no adapter exists.
     pub fn new(
         cfg: AnthropicConfig,
         creds: Arc<dyn CredentialSource>,
@@ -100,6 +103,7 @@ impl AnthropicAdapter {
         tweak: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, ConfigError> {
         super::validate_pricing(&cfg.pricing, &[RequestKind::TextGeneration])?;
+        let base = super::remote_base(&cfg.base_url)?;
         creds
             .get(&cfg.credential_name)
             .map_err(|_| ConfigError::CredentialUnavailable)?;
@@ -113,6 +117,7 @@ impl AnthropicAdapter {
                 kinds: vec![RequestKind::TextGeneration],
             },
             cfg,
+            base,
             creds,
             ledger,
             http,
@@ -144,7 +149,7 @@ impl AnthropicAdapter {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.cfg.base_url.trim_end_matches('/'), path)
+        super::endpoint(&self.base, path)
     }
 
     /// `GET /v1/models` as model cards. A flag the response does not carry is `Unknown`, which the router treats as no. `today` is `YYYY-MM-DD`.
@@ -1045,6 +1050,43 @@ mod tests {
         }
     }
 
+    fn built_at(base: &str) -> Result<AnthropicAdapter, ConfigError> {
+        let mut cfg = AnthropicConfig::new("anthropic-api-key", "claude-test-model", PRICING);
+        cfg.base_url = base.into();
+        AnthropicAdapter::new(cfg, key_source(), Arc::new(Ledger::new(1)))
+    }
+
+    /// The base URL is parsed and checked once, like the OpenAI-compatible adapter's: it must be https (plain http only on a loopback
+    /// IP literal), with no user-info, query or fragment. It was concatenated unchecked before.
+    #[test]
+    fn the_base_url_must_be_https_and_well_formed() {
+        for url in [
+            "http://api.example.com",
+            "http://localhost:8080",
+            "https://user:pw@api.example.com",
+            "https://api.example.com/?k=v",
+            "https://api.example.com/#f",
+            "ftp://api.example.com",
+            "not a url",
+        ] {
+            assert_eq!(built_at(url).err(), Some(ConfigError::BadUrl), "{url}");
+        }
+        for url in [
+            "https://api.anthropic.com",
+            "https://gateway.example.com/anthropic/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(built_at(url).is_ok(), "{url}");
+        }
+        // requests go to the parsed base
+        let a = built_at("https://API.example.com/anthropic/").unwrap();
+        assert_eq!(
+            a.url("/v1/messages"),
+            "https://api.example.com/anthropic/v1/messages"
+        );
+    }
+
     #[tokio::test]
     async fn a_connect_timeout_is_a_request_never_sent_and_is_released_at_no_charge() {
         let Some(addr) = super::super::test_support::blackholed_addr() else {
@@ -1052,7 +1094,7 @@ mod tests {
         };
         let ledger = Arc::new(Ledger::new(10_000_000));
         let mut cfg = AnthropicConfig::new("anthropic-api-key", "claude-test-model", PRICING);
-        cfg.base_url = format!("http://{addr}");
+        cfg.base_url = format!("https://{addr}"); // the connect hangs before any TLS; a remote provider must be https
         cfg.timeout = Duration::from_secs(20);
         cfg.connect_timeout = Duration::from_millis(300);
         let a = AnthropicAdapter::build(
@@ -1205,7 +1247,7 @@ mod tests {
         };
         let ledger = Arc::new(Ledger::new(10_000_000));
         let a = adapter_at(
-            &format!("http://{addr}"),
+            &format!("https://{addr}"), // the connect hangs before any TLS; a remote provider must be https
             key_source(),
             &ledger,
             Duration::from_millis(400),
