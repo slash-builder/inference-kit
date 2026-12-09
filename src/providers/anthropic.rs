@@ -8,6 +8,10 @@
 //!   whose `error.details.error_code` is `enforced_spend_limit_reached` (no `retry-after`);
 //! - every other error maps to a class (`Auth`, `RateLimited{retry-after}`, `Overloaded`, `Unavailable`, `Timeout`, `ContextOverflow`, `Network`) and
 //!   **never carries the upstream body or any header**;
+//! - **replies are bounded and fail closed**: a reply is read up to [`MAX_RESPONSE_BYTES`](super::MAX_RESPONSE_BYTES) (1 MiB) and no further; a
+//!   200 that is over the cap, not a JSON object, or without a `content` array of well-formed blocks (a `text` block needs a string `text`)
+//!   and a string `stop_reason` is [`ProviderError::InvalidResponse`], never an `Ok` with empty text. It was answered, so it is charged from
+//!   its usage if well typed, else at the reserved worst case;
 //! - **no embeddings**: Anthropic has no embeddings API, so this adapter's `kinds` is text generation only.
 //!
 //! Not in this slice: streaming (SSE, including the mid-stream `event: error`), tool definitions, structured output, images, batch, prompt-cache
@@ -165,16 +169,21 @@ impl AnthropicAdapter {
             .map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry_after = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified by its status alone
-            Err(_) if status != 200 => String::new(),
-            Err(e) => return Err(transport_error(e)),
-        };
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
         if status != 200 {
+            // an oversized error body is not read, and one that breaks while it is read is not a network fault: the status alone
+            // classifies it
+            let body = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(classify(status, retry_after, &body));
         }
+        let bytes = read
+            .map_err(transport_error)?
+            .ok_or(ProviderError::InvalidResponse)?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Ok(parse_models(&self.cfg.provider_id, &body, today))
     }
 }
@@ -266,6 +275,36 @@ pub(crate) fn classify(status: u16, retry_after: Option<u32>, body: &Value) -> P
     }
 }
 
+/// What a Messages reply says: its text and why it stopped. **Fails closed** ([`ProviderError::InvalidResponse`]) on anything that is not
+/// the documented shape: `content` missing or not an array, a block that is not an object or has no string `type`, a `text` block
+/// whose `text` is not a string, or a `stop_reason` that is missing or not a string. Blocks of other types (`tool_use`, `thinking`, ...)
+/// carry no text and are skipped, so a tool-use stop with no text block is a valid empty answer.
+fn messages_answer(body: &Value) -> Result<(String, &str), ProviderError> {
+    let bad = ProviderError::InvalidResponse;
+    let blocks = body
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or(bad.clone())?;
+    let stop_reason = body
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .ok_or(bad.clone())?;
+    let mut completion = String::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => completion.push_str(
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or(bad.clone())?,
+            ),
+            Some(_) => {}
+            None => return Err(bad),
+        }
+    }
+    Ok((completion, stop_reason))
+}
+
 fn finish_of(stop_reason: &str) -> FinishReason {
     match stop_reason {
         "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
@@ -329,10 +368,31 @@ impl ProviderAdapter for AnthropicAdapter {
         };
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified and charged by its status alone (below), not as a network fault
-            Err(_) if status != 200 => String::new(),
+        // never more than the cap in memory, announced length or not
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
+        if status != 200 {
+            // an error status is released, except the few a gateway uses when it gave up on a call the vendor may have finished; an
+            // oversized error body, or one that breaks while it is read, is not read: the status alone classifies it and decides the
+            // charge (only a 200 whose body breaks is charged as possibly billed)
+            if super::status_may_have_been_billed(status) {
+                self.ledger.settle_reserved(reservation);
+            } else {
+                self.ledger.release(reservation);
+            }
+            let body: Value = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
+            return Err(classify(status, retry, &body));
+        }
+        let bytes = match read {
+            Ok(Some(b)) => b,
+            // a 200 was answered, so it may have been billed; one over the cap is not an answer
+            Ok(None) => {
+                self.ledger.settle_reserved(reservation);
+                return Err(ProviderError::InvalidResponse);
+            }
             Err(e) => {
                 // a 200 was accepted and its reply broke: the vendor may have billed it
                 if may_have_been_billed(&e) {
@@ -343,16 +403,14 @@ impl ProviderAdapter for AnthropicAdapter {
                 return Err(transport_error(e));
             }
         };
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if status != 200 {
-            // an error status is released, except the few a gateway uses when it gave up on a call the vendor may have finished
-            if super::status_may_have_been_billed(status) {
+        // a 200 was answered, so it may have been billed; one that is not a JSON object is not an answer
+        let body: Value = match serde_json::from_slice(&bytes) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
                 self.ledger.settle_reserved(reservation);
-            } else {
-                self.ledger.release(reservation);
+                return Err(ProviderError::InvalidResponse);
             }
-            return Err(classify(status, retry, &body));
-        }
+        };
 
         let usage = Usage {
             input_tokens: body["usage"]["input_tokens"].as_u64().unwrap_or(0),
@@ -371,17 +429,8 @@ impl ProviderAdapter for AnthropicAdapter {
         } else {
             self.ledger.settle_reserved(reservation);
         }
-        let completion: String = body["content"]
-            .as_array()
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|b| b["type"] == "text")
-                    .filter_map(|b| b["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default();
+        // after any spend is settled above: a reply of the wrong shape was billed all the same
+        let (completion, stop_reason) = messages_answer(&body)?;
         let served = body["model"]
             .as_str()
             .unwrap_or(&self.cfg.model)
@@ -402,10 +451,10 @@ impl ProviderAdapter for AnthropicAdapter {
                 session_id: Default::default(),
                 request_id: String::new(),
             }),
-            finish: finish_of(body["stop_reason"].as_str().unwrap_or("end_turn")),
+            finish: finish_of(stop_reason),
             model_served: served,
             bytes_sent,
-            bytes_received: text.len() as u64,
+            bytes_received: bytes.len() as u64,
         })
     }
 }
@@ -1263,5 +1312,414 @@ mod tests {
             AnthropicConfig::new("k", "m", PRICING).connect_timeout,
             Duration::from_secs(10)
         );
+    }
+
+    // ------------------------------------------------------------------------------------------------------ bounded replies
+
+    async fn serve_raw(s: &MockServer, status: u16, body: String) {
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_raw(body.into_bytes(), "application/json"),
+            )
+            .mount(s)
+            .await;
+    }
+    /// A valid reply padded with trailing whitespace (still valid JSON) to exactly `bytes` bytes.
+    fn padded_to(bytes: usize) -> String {
+        let body = serde_json::to_string(&ok_body("end_turn", "fits")).unwrap();
+        format!("{body}{}", " ".repeat(bytes - body.len()))
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_read_up_to_1_mib_and_no_further_and_an_over_cap_one_is_charged_as_billed() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let s = MockServer::start().await;
+        serve_raw(&s, 200, padded_to(MAX_RESPONSE_BYTES)).await;
+        let (a, _) = adapter(&s, 10_000_000);
+        assert_eq!(
+            text_of(&a.call(&req("hi")).await.unwrap()),
+            "fits",
+            "exactly the cap is read"
+        );
+        for over in [MAX_RESPONSE_BYTES + 1, 8 * MAX_RESPONSE_BYTES] {
+            let s = MockServer::start().await;
+            serve_raw(&s, 200, padded_to(over)).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&req("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{over} bytes"
+            );
+            assert_eq!(
+                ledger.spent(),
+                worst_for_hi(),
+                "a 200 that came back was possibly billed: never zero"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endless_chunked_reply_without_a_length_is_cut_off_at_the_cap() {
+        let base = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = adapter_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(20),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            a.call(&req("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+        assert_eq!(
+            a.discover_models("2026-01-01").await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    /// An error body past the cap is not read, so what it says cannot reclassify the call: the status alone does. (Within the cap the
+    /// same body says "prompt is too long", a `ContextOverflow`; the test pins that too, so it is the cap that makes the difference.)
+    #[tokio::test]
+    async fn an_oversized_error_body_is_classified_by_its_status_alone_and_released() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let too_long = |size: usize| {
+            let head = r#"{"error":{"type":"invalid_request_error","message":"prompt is too long"},"pad":""#;
+            format!("{head}{}\"}}", "x".repeat(size - head.len() - 2))
+        };
+        for (size, want) in [
+            (MAX_RESPONSE_BYTES, ProviderError::ContextOverflow),
+            (MAX_RESPONSE_BYTES + 1, ProviderError::Other),
+        ] {
+            let s = MockServer::start().await;
+            serve_raw(&s, 400, too_long(size)).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(a.call(&req("hi")).await.unwrap_err(), want, "{size}");
+            assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_raw(too_long(size).into_bytes(), "application/json"),
+                )
+                .mount(&s)
+                .await;
+            assert_eq!(
+                a.discover_models("2026-01-01").await.unwrap_err(),
+                want,
+                "{size} listing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_listing_is_read_up_to_1_mib_and_no_further() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let listing = |pad: usize| {
+            let head = r#"{"data":[{"id":"claude-a"}]}"#;
+            format!("{head}{}", " ".repeat(pad - head.len()))
+        };
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(listing(MAX_RESPONSE_BYTES).into_bytes(), "application/json"),
+            )
+            .mount(&s)
+            .await;
+        let (a, _) = adapter(&s, 1);
+        assert_eq!(a.discover_models("2026-01-01").await.unwrap().len(), 1);
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                listing(MAX_RESPONSE_BYTES + 1).into_bytes(),
+                "application/json",
+            ))
+            .mount(&s)
+            .await;
+        let (a, _) = adapter(&s, 1);
+        assert_eq!(
+            a.discover_models("2026-01-01").await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    // ------------------------------------------------------------------------------------------------------ fail closed on shape
+
+    /// A reply that is not a JSON object, whatever it is: raw bodies.
+    fn not_an_object() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "truncated",
+                r#"{"content":[{"type":"text","text":"hal"#.into(),
+            ),
+            ("not json", "hello".into()),
+            ("empty body", String::new()),
+            ("null", "null".into()),
+            ("array", "[]".into()),
+            ("string", r#""an answer""#.into()),
+            ("number", "42".into()),
+        ]
+    }
+    /// An object that is not a Messages reply: each is `ok_body` with one thing wrong.
+    fn wrong_shape() -> Vec<(&'static str, Value)> {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut b = ok_body("end_turn", "hello");
+            b["usage"] = json!({"input_tokens":3,"output_tokens":2});
+            f(&mut b);
+            b
+        };
+        vec![
+            ("empty object", json!({})),
+            (
+                "an error object",
+                json!({"type":"error","error":{"type":"x","message":"x"}}),
+            ),
+            (
+                "no content",
+                with(&|b| {
+                    b.as_object_mut().unwrap().remove("content");
+                }),
+            ),
+            ("content null", with(&|b| b["content"] = Value::Null)),
+            ("content a string", with(&|b| b["content"] = json!("hello"))),
+            (
+                "content an object",
+                with(&|b| b["content"] = json!({"type":"text","text":"hello"})),
+            ),
+            (
+                "block not an object",
+                with(&|b| b["content"] = json!(["hello"])),
+            ),
+            (
+                "block without a type",
+                with(&|b| b["content"] = json!([{"text":"hello"}])),
+            ),
+            (
+                "block type not a string",
+                with(&|b| b["content"] = json!([{"type":1,"text":"hello"}])),
+            ),
+            (
+                "text block without text",
+                with(&|b| b["content"] = json!([{"type":"text"}])),
+            ),
+            (
+                "text null",
+                with(&|b| b["content"] = json!([{"type":"text","text":null}])),
+            ),
+            (
+                "text a number",
+                with(&|b| b["content"] = json!([{"type":"text","text":7}])),
+            ),
+            (
+                "a good block then a bad one",
+                with(&|b| b["content"] = json!([{"type":"text","text":"ok"},{"type":"text"}])),
+            ),
+            (
+                "no stop_reason",
+                with(&|b| {
+                    b.as_object_mut().unwrap().remove("stop_reason");
+                }),
+            ),
+            (
+                "stop_reason null",
+                with(&|b| b["stop_reason"] = Value::Null),
+            ),
+            (
+                "stop_reason a number",
+                with(&|b| b["stop_reason"] = json!(1)),
+            ),
+            (
+                "stop_reason an object",
+                with(&|b| b["stop_reason"] = json!({"x":1})),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_200_that_is_not_json_or_not_an_object_is_invalid_never_an_empty_answer_and_is_charged_the_worst_case(
+    ) {
+        for (what, body) in not_an_object() {
+            let s = MockServer::start().await;
+            serve_raw(&s, 200, body).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&req("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+            assert_eq!(
+                (ledger.spent(), ledger.available()),
+                (worst_for_hi(), 10_000_000 - worst_for_hi()),
+                "{what}: it was answered, so it may have been billed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_200_of_the_wrong_shape_is_invalid_and_settled_from_its_usage_when_it_has_one() {
+        let from_usage = PRICING.cost(&Usage {
+            input_tokens: 3,
+            output_tokens: 2,
+            ..Usage::default()
+        });
+        assert!(from_usage < worst_for_hi(), "premise: the usage is cheaper");
+        for (what, body) in wrong_shape() {
+            // the charge follows the usage the reply reports (if well typed), exactly as for a good reply
+            let reports_usage = body["usage"]["input_tokens"].is_u64();
+            let s = MockServer::start().await;
+            serve(&s, 200, body).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&req("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+            assert_eq!(
+                ledger.spent(),
+                if reports_usage {
+                    from_usage
+                } else {
+                    worst_for_hi()
+                },
+                "{what}"
+            );
+        }
+        // a usage that is not well typed is not trusted: the worst case
+        let mut b = ok_body("end_turn", "x");
+        b["content"] = Value::Null;
+        b["usage"] = json!({"input_tokens":"1000","output_tokens":500});
+        let s = MockServer::start().await;
+        serve(&s, 200, b).await;
+        let (a, ledger) = adapter(&s, 10_000_000);
+        assert_eq!(
+            a.call(&req("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_200_is_not_final_in_a_chain_but_does_not_become_an_answer() {
+        // run_chain used to treat the empty Ok as the final answer and never try the next provider
+        let s = MockServer::start().await;
+        serve_raw(&s, 200, "not json".into()).await;
+        let (a, _) = adapter(&s, 10_000_000);
+        let next = ScriptedProvider::new("gemini", Locality::Saas, &[RequestKind::TextGeneration]);
+        let chain: Vec<Arc<dyn ProviderAdapter>> = vec![Arc::new(a), next.clone()];
+        let policy = Policy {
+            version: 1,
+            rules: vec![Rule::allow("all", ProviderMatch::Any, &[])],
+        };
+        let label = Label::new(
+            SourceKind::HouseholdFile,
+            &["notes"],
+            &[Subject::person("alice", AgeBand::Adult)],
+        );
+        let (reply, _) = run_chain(
+            &chain,
+            &policy,
+            &label,
+            &req("hi"),
+            &ChainConfig::new(Purpose::Answer, 2),
+            &VecSink::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next.calls(),
+            1,
+            "the bad reply was an error, so the chain went on"
+        );
+        assert!(matches!(reply.output, Output::Text(_)));
+    }
+
+    /// Every legitimate reply shape still parses: nothing above is stricter than the documented reply.
+    #[tokio::test]
+    async fn the_legitimate_reply_shapes_still_succeed() {
+        let cases: Vec<(&str, Value, &str, FinishReason)> = vec![
+            (
+                "end_turn",
+                ok_body("end_turn", "hello"),
+                "hello",
+                FinishReason::Stop,
+            ),
+            (
+                "stop_sequence",
+                ok_body("stop_sequence", "a"),
+                "a",
+                FinishReason::Stop,
+            ),
+            (
+                "max_tokens",
+                ok_body("max_tokens", "cut"),
+                "cut",
+                FinishReason::Length,
+            ),
+            (
+                "refusal",
+                ok_body("refusal", "no"),
+                "no",
+                FinishReason::Refusal,
+            ),
+            (
+                "tool_use with an empty text block",
+                ok_body("tool_use", ""),
+                "",
+                FinishReason::ToolCalls,
+            ),
+            (
+                "tool_use with no text block at all",
+                {
+                    let mut b = ok_body("tool_use", "");
+                    b["content"] = json!([{"type":"tool_use","id":"t","name":"f","input":{}}]);
+                    b
+                },
+                "",
+                FinishReason::ToolCalls,
+            ),
+            (
+                "thinking then text, and an unknown block type",
+                {
+                    let mut b = ok_body("end_turn", "");
+                    b["content"] = json!([{"type":"thinking","thinking":"hm","signature":"s"},{"type":"text","text":"a"},{"type":"future_block"},{"type":"text","text":"b"}]);
+                    b
+                },
+                "ab",
+                FinishReason::Stop,
+            ),
+            (
+                "a refusal with no content blocks",
+                {
+                    let mut b = ok_body("refusal", "");
+                    b["content"] = json!([]);
+                    b
+                },
+                "",
+                FinishReason::Refusal,
+            ),
+        ];
+        for (what, body, want_text, want_finish) in cases {
+            let s = MockServer::start().await;
+            serve(&s, 200, body).await;
+            let (a, _) = adapter(&s, 10_000_000);
+            let r = a
+                .call(&req("hi"))
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(
+                (text_of(&r), r.finish),
+                (want_text.to_string(), want_finish),
+                "{what}"
+            );
+        }
     }
 }

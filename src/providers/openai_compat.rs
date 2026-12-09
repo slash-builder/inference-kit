@@ -70,8 +70,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{check_remote_scheme, check_shape, host_of, parse_base};
-pub use super::{Budget, ConfigError};
+use super::{check_remote_scheme, check_shape, host_of, parse_base, read_capped};
+pub use super::{Budget, ConfigError, MAX_RESPONSE_BYTES};
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatConfig {
@@ -979,10 +979,7 @@ impl OpenAiCompatAdapter {
         }
         if p.normalize {
             for v in &mut vectors {
-                let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if n > 0.0 {
-                    v.iter_mut().for_each(|x| *x /= n);
-                }
+                super::normalize_in_place(v)?;
             }
         }
         let served = resp["model"].as_str().unwrap_or(model).to_string();
@@ -1196,30 +1193,13 @@ fn chat_answer(resp: &Value) -> Result<(FinishReason, String), ProviderError> {
 /// on a missing or non-array `data`, an entry without an `embedding` array, or any element that is not a finite number: a vector is never
 /// silently shortened.
 fn embedding_vectors(resp: &Value) -> Result<Vec<Vec<f32>>, ProviderError> {
-    let bad = || ProviderError::InvalidResponse;
     resp.get("data")
         .and_then(Value::as_array)
-        .ok_or_else(bad)?
+        .ok_or(ProviderError::InvalidResponse)?
         .iter()
-        .map(|d| {
-            d.get("embedding")
-                .and_then(Value::as_array)
-                .ok_or_else(bad)?
-                .iter()
-                .map(|x| {
-                    x.as_f64()
-                        .map(|f| f as f32)
-                        .filter(|f| f.is_finite())
-                        .ok_or_else(bad)
-                })
-                .collect()
-        })
+        .map(|d| super::finite_f32_vector(d.get("embedding").unwrap_or(&Value::Null)))
         .collect()
 }
-
-/// The most of a chat or embedding reply that is read (1 MiB, the same as a model listing). A longer reply, announced or not, is
-/// [`ProviderError::InvalidResponse`]: it is never read into memory past this.
-pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 /// The most of a model listing that is read. A large Ollama `/api/tags` entry is well under 1 KB, so this is room for about a thousand
 /// models; anything bigger is not a listing this adapter trusts.
@@ -1228,25 +1208,6 @@ pub const MAX_LISTING_BYTES: usize = 1 << 20;
 pub const MAX_LISTED_MODELS: usize = 4096;
 /// The longest model id accepted from a listing.
 pub const MAX_MODEL_ID_BYTES: usize = 256;
-
-/// Read a reply body, but no more than `cap` bytes: `Ok(None)` if it is (or announces that it is) longer. The announced length is checked
-/// first; the running total is checked on every chunk, so a chunked or lying reply is cut off as soon as it passes the cap.
-async fn read_capped(
-    mut resp: reqwest::Response,
-    cap: usize,
-) -> Result<Option<Vec<u8>>, reqwest::Error> {
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Ok(None);
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > cap {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(Some(buf))
-}
 
 /// The ids in `body[list][*][field]`. Fails closed: a missing or non-array list, too many entries, or any entry whose id is not a non-empty
 /// string of at most [`MAX_MODEL_ID_BYTES`] without control characters makes the whole listing `ProviderError::Other`.
@@ -3899,34 +3860,13 @@ mod tests {
         assert!(a.list_models().await.unwrap().is_empty());
     }
 
-    /// A server that answers with a chunked body (no length announced) that never stops: only the running total can cut it off.
-    fn endless_chunked_server() -> String {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-        let addr = listener.local_addr().expect("local address").to_string();
-        std::thread::spawn(move || {
-            while let Ok((mut conn, _)) = listener.accept() {
-                let mut buf = [0u8; 65536];
-                let _ = conn.read(&mut buf);
-                let _ = conn.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n",
-                );
-                let chunk = format!("{:x}\r\n{}\r\n", 16 * 1024, " ".repeat(16 * 1024));
-                // stops when the client hangs up (or after 64 MiB, far past the cap)
-                for _ in 0..4096 {
-                    if conn.write_all(chunk.as_bytes()).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        addr
-    }
-
     #[tokio::test]
     async fn an_endless_chunked_listing_is_cut_off_at_the_cap() {
         let mut c = OpenAiCompatConfig::ollama("m");
-        c.base_url = format!("http://{}", endless_chunked_server());
+        c.base_url = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
         c.timeout = Duration::from_secs(20);
         let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
         assert_eq!(a.list_models().await, Err(ProviderError::Other));
@@ -4254,7 +4194,10 @@ mod tests {
     #[tokio::test]
     async fn an_endless_chunked_chat_or_embedding_reply_without_a_length_is_cut_off_at_the_cap() {
         let mut c = OpenAiCompatConfig::ollama("m");
-        c.base_url = format!("http://{}", endless_chunked_server());
+        c.base_url = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
         c.embedding_model = Some("e".into());
         c.timeout = Duration::from_secs(20);
         let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
@@ -4270,7 +4213,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_saas_reply_was_answered_so_it_is_charged_at_the_reserved_worst_case() {
-        let base = format!("http://{}", endless_chunked_server());
+        let base = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
         let ledger = Arc::new(Ledger::new(10_000_000));
         let a = saas_at(
             &base,
@@ -5070,5 +5016,49 @@ mod tests {
         assert!(!closes_unopened_think_block("The closing tag is </think>."));
         assert!(!closes_unopened_think_block("<think>\n</think>\nas a pair"));
         assert!(!closes_unopened_think_block("no tags at all"));
+    }
+
+    /// The sum of squares of `[1e20, 2e20, 3.0]` overflows an `f32` (1e40 > 3.4e38), which used to give an all-zero vector as a success.
+    #[tokio::test]
+    async fn normalising_large_or_small_components_is_correct_not_all_zeros() {
+        async fn normalised(values: &str) -> Vec<f32> {
+            let s = MockServer::start().await;
+            serve_raw(
+                &s,
+                "/v1/embeddings",
+                200,
+                format!(r#"{{"data":[{{"embedding":{values}}}]}}"#),
+            )
+            .await;
+            let mut c = cfg(&s);
+            c.embedding_model = Some("e".into());
+            let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+            let Request::Embedding(mut p) = embed_req(&["q"]) else {
+                unreachable!()
+            };
+            p.normalize = true;
+            match a.call(&Request::Embedding(p)).await.unwrap().output {
+                Output::Embeddings(e) => e.vectors.into_iter().next().unwrap(),
+                o => panic!("{o:?}"),
+            }
+        }
+        let v = normalised("[1e20,2e20,3.0]").await;
+        let norm = (1e40f64 + 4e40 + 9.0).sqrt();
+        let want = [1e20 / norm, 2e20 / norm, 3.0 / norm];
+        for (got, want) in v.iter().zip(want) {
+            assert!(
+                (f64::from(*got) - want).abs() <= want * 1e-6,
+                "{v:?} vs {want:?}"
+            );
+        }
+        // small components used to underflow the f32 sum to zero and be returned unscaled
+        let v = normalised("[1e-30,1e-30]").await;
+        assert!(
+            v.iter()
+                .all(|x| (x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6),
+            "{v:?}"
+        );
+        // a genuinely zero vector stays zero
+        assert_eq!(normalised("[0.0,0.0]").await, vec![0.0, 0.0]);
     }
 }
