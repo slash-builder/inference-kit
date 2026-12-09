@@ -4,10 +4,10 @@
 //! a new dependency (no `clap` in Cargo.toml's dependency list).
 //!
 //! Subcommands:
-//!   hash <path>                    Print the BLAKE3 hex digest of a file.
+//!   `hash <path>`                  Print the BLAKE3 hex digest of a file.
 //!                                   Always available (no `candle` feature needed) —
 //!                                   this is what `scripts/fetch-model.sh` shells out to.
-//!   infer --model <id> --prompt <text> [--temperature F] [--top-p F] [--max-tokens N]
+//!   `infer --model <id> --prompt <text> [--temperature F] [--top-p F] [--max-tokens N]`
 //!                                   Real local inference. Requires `--features candle`
 //!                                   and a fetched model (`make fetch-model`).
 //!   cache-stats                    Print cache_stats() for a freshly constructed service.
