@@ -8,6 +8,11 @@
 //! - **thinking tokens are billed as output** (`thoughtsTokenCount` is added to the output count) and cached tokens are priced as cache reads;
 //! - errors map to classes and **never carry the upstream body or any header**; a daily-quota 429 is `BudgetExceeded` (it will not clear by
 //!   retrying), an ordinary rate limit is `RateLimited`, and the 400 that Google returns for a bad key is `Auth`;
+//! - **replies are bounded and fail closed**: a reply is read up to [`MAX_RESPONSE_BYTES`](super::MAX_RESPONSE_BYTES) (1 MiB) and no further; a
+//!   200 that is over the cap, not a JSON object, or without the documented fields (`candidates[0].finishReason` and its `content.parts`, with
+//!   the two exceptions the API makes: a blocked prompt, and a blocked or cut-off candidate that carries no content) is
+//!   [`ProviderError::InvalidResponse`], never an `Ok` with empty text. It was answered, so it is charged from its usage if well typed, else
+//!   at the reserved worst case;
 //! - embeddings go through `batchEmbedContents`; `model_served` records which embedding model produced the vectors, because two Gemini
 //!   embedding models have incompatible vector spaces and a silent swap would corrupt an index.
 //!
@@ -252,8 +257,14 @@ impl GeminiAdapter {
                 maybe_billed: true,
             });
         };
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        Ok((sent, parsed, bytes.len() as u64))
+        // a 200 that is not a JSON object is not an answer (it was answered, so it may have been billed)
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) if v.is_object() => Ok((sent, v, bytes.len() as u64)),
+            _ => Err(PostFailure {
+                err: ProviderError::InvalidResponse,
+                maybe_billed: true,
+            }),
+        }
     }
 
     async fn generate(
@@ -313,31 +324,8 @@ impl GeminiAdapter {
             self.budget.ledger.settle_reserved(reservation);
         }
 
-        let cand = &resp["candidates"][0];
-        let parts = cand["content"]["parts"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let blocked_prompt = !resp["promptFeedback"]["blockReason"].is_null() && cand.is_null();
-        let finish = if blocked_prompt {
-            FinishReason::ContentFilter
-        } else if parts.iter().any(|x| x.get("functionCall").is_some()) {
-            FinishReason::ToolCalls
-        } else {
-            match cand["finishReason"].as_str().unwrap_or("STOP") {
-                "MAX_TOKENS" => FinishReason::Length,
-                "STOP" => FinishReason::Stop,
-                // SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII, IMAGE_SAFETY, LANGUAGE, ...: blocked, not retried elsewhere
-                "FINISH_REASON_UNSPECIFIED" | "OTHER" => FinishReason::Stop,
-                _ => FinishReason::ContentFilter,
-            }
-        };
-        let completion: String = parts
-            .iter()
-            .filter(|x| x["thought"] != true)
-            .filter_map(|x| x["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("");
+        // after any spend is settled above: a reply of the wrong shape was billed all the same
+        let (finish, completion) = candidate_answer(&resp)?;
         let served = resp["modelVersion"]
             .as_str()
             .unwrap_or(&self.cfg.model)
@@ -446,6 +434,75 @@ impl GeminiAdapter {
             bytes_received: received,
         })
     }
+}
+
+/// What a `generateContent` reply says: how it finished and its text (thought parts left out). **Fails closed**
+/// ([`ProviderError::InvalidResponse`]) on anything that is not the documented shape:
+/// - with no candidate, a `promptFeedback.blockReason` that is a string is the one valid reply (the prompt itself was blocked: a
+///   content-filter result with no text); without it, `candidates` missing, empty or not an array is invalid;
+/// - the first candidate not an object, or its `finishReason` missing or not a string;
+/// - `content` not an object, `parts` not an array, a part that is not an object, or a `text` that is not a string;
+/// - a normal stop (`STOP`, `OTHER`, unspecified) or a function call with no `parts` at all. A candidate that ended in `MAX_TOKENS` or
+///   was blocked (`SAFETY`, `RECITATION`, ...) may carry no content: Gemini omits it, and the empty text is the result.
+fn candidate_answer(resp: &Value) -> Result<(FinishReason, String), ProviderError> {
+    let bad = ProviderError::InvalidResponse;
+    let candidates: &[Value] = match resp.get("candidates") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad),
+    };
+    let Some(cand) = candidates.first() else {
+        return match resp
+            .get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+        {
+            Some(Value::String(_)) => Ok((FinishReason::ContentFilter, String::new())),
+            _ => Err(bad),
+        };
+    };
+    let cand = cand.as_object().ok_or(bad.clone())?;
+    let reason = cand
+        .get("finishReason")
+        .and_then(Value::as_str)
+        .ok_or(bad.clone())?;
+    let parts: Option<&Vec<Value>> = match cand.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(c)) => match c.get("parts") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(p)) => Some(p),
+            Some(_) => return Err(bad),
+        },
+        Some(_) => return Err(bad),
+    };
+    let mut completion = String::new();
+    let mut calls_a_function = false;
+    for part in parts.map(Vec::as_slice).unwrap_or_default() {
+        let part = part.as_object().ok_or(bad.clone())?;
+        calls_a_function |= part.contains_key("functionCall");
+        match part.get("text") {
+            None => {}
+            Some(Value::String(t)) if part.get("thought") != Some(&Value::Bool(true)) => {
+                completion.push_str(t)
+            }
+            Some(Value::String(_)) => {}
+            Some(_) => return Err(bad),
+        }
+    }
+    let finish = if calls_a_function {
+        FinishReason::ToolCalls
+    } else {
+        match reason {
+            "MAX_TOKENS" => FinishReason::Length,
+            "STOP" => FinishReason::Stop,
+            // SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII, IMAGE_SAFETY, LANGUAGE, ...: blocked, not retried elsewhere
+            "FINISH_REASON_UNSPECIFIED" | "OTHER" => FinishReason::Stop,
+            _ => FinishReason::ContentFilter,
+        }
+    };
+    if parts.is_none() && matches!(finish, FinishReason::Stop | FinishReason::ToolCalls) {
+        return Err(bad);
+    }
+    Ok((finish, completion))
 }
 
 fn transport_error(e: reqwest::Error) -> ProviderError {
@@ -1736,6 +1793,329 @@ mod tests {
                 Ok(cards) => assert!(fits && cards.len() == 1),
                 Err(e) => assert!(!fits && e == ProviderError::InvalidResponse, "{e:?}"),
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------ fail closed on shape
+
+    fn not_an_object() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "truncated",
+                r#"{"candidates":[{"content":{"parts":[{"text":"hal"#.into(),
+            ),
+            ("not json", "hello".into()),
+            ("empty body", String::new()),
+            ("null", "null".into()),
+            ("array", "[]".into()),
+            ("string", r#""an answer""#.into()),
+            ("number", "42".into()),
+        ]
+    }
+    /// An object that is not a `generateContent` reply: each is `ok("STOP", "hello")` with one thing wrong, and a usage small enough to
+    /// be told from the worst case.
+    fn wrong_shape() -> Vec<(&'static str, Value)> {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut b = ok("STOP", "hello");
+            b["usageMetadata"] = json!({"promptTokenCount":3,"candidatesTokenCount":2});
+            f(&mut b);
+            b
+        };
+        vec![
+            ("empty object", json!({})),
+            (
+                "an error object",
+                json!({"error":{"code":400,"message":"x","status":"INVALID_ARGUMENT"}}),
+            ),
+            (
+                "no candidates",
+                with(&|b| {
+                    b.as_object_mut().unwrap().remove("candidates");
+                }),
+            ),
+            (
+                "candidates empty and nothing blocked",
+                with(&|b| b["candidates"] = json!([])),
+            ),
+            ("candidates null", with(&|b| b["candidates"] = Value::Null)),
+            (
+                "candidates an object",
+                with(&|b| {
+                    b["candidates"] =
+                        json!({"content":{"parts":[{"text":"x"}]},"finishReason":"STOP"})
+                }),
+            ),
+            (
+                "candidates a string",
+                with(&|b| b["candidates"] = json!("x")),
+            ),
+            (
+                "candidate not an object",
+                with(&|b| b["candidates"] = json!(["x"])),
+            ),
+            (
+                "blockReason not a string and no candidate",
+                with(&|b| {
+                    b["candidates"] = json!([]);
+                    b["promptFeedback"] = json!({"blockReason":7});
+                }),
+            ),
+            (
+                "no finishReason",
+                with(&|b| {
+                    b["candidates"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("finishReason");
+                }),
+            ),
+            (
+                "finishReason null",
+                with(&|b| b["candidates"][0]["finishReason"] = Value::Null),
+            ),
+            (
+                "finishReason a number",
+                with(&|b| b["candidates"][0]["finishReason"] = json!(1)),
+            ),
+            (
+                "a normal stop with no content",
+                with(&|b| {
+                    b["candidates"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("content");
+                }),
+            ),
+            (
+                "a normal stop with no parts",
+                with(&|b| b["candidates"][0]["content"] = json!({"role":"model"})),
+            ),
+            (
+                "content a string",
+                with(&|b| b["candidates"][0]["content"] = json!("hello")),
+            ),
+            (
+                "parts an object",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!({"text":"hello"})),
+            ),
+            (
+                "parts a string",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!("hello")),
+            ),
+            (
+                "part not an object",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!(["hello"])),
+            ),
+            (
+                "text null",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!([{"text":null}])),
+            ),
+            (
+                "text a number",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!([{"text":7}])),
+            ),
+            (
+                "a good part then a bad one",
+                with(&|b| {
+                    b["candidates"][0]["content"]["parts"] = json!([{"text":"ok"},{"text":false}])
+                }),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_200_that_is_not_json_or_not_an_object_is_invalid_never_an_empty_answer_and_is_charged_the_worst_case(
+    ) {
+        for (what, body) in not_an_object() {
+            let s = MockServer::start().await;
+            serve_raw(&s, CHAT, 200, body.clone()).await;
+            serve_raw(&s, EMBED, 200, body).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+            assert_eq!(
+                (ledger.spent(), ledger.available()),
+                (worst_for_hi(), 10_000_000 - worst_for_hi()),
+                "{what}: it was answered, so it may have been billed"
+            );
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                a.call(&embed_req(&["a"])).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what} embed"
+            );
+            assert!(
+                ledger.spent() > 0,
+                "{what} embed: charged as possibly billed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_200_of_the_wrong_shape_is_invalid_and_settled_from_its_usage_when_it_has_one() {
+        let from_usage = PRICING.cost(&Usage {
+            input_tokens: 3,
+            output_tokens: 2,
+            ..Usage::default()
+        });
+        assert!(from_usage < worst_for_hi(), "premise: the usage is cheaper");
+        for (what, body) in wrong_shape() {
+            // the charge follows the usage the reply reports (if complete), exactly as for a good reply
+            let reports_usage = body["usageMetadata"]["promptTokenCount"].is_u64();
+            let s = MockServer::start().await;
+            serve(&s, 200, body).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+            assert_eq!(
+                ledger.spent(),
+                if reports_usage {
+                    from_usage
+                } else {
+                    worst_for_hi()
+                },
+                "{what}"
+            );
+        }
+        // a usage that is not well typed is not trusted: the worst case
+        let mut b = ok("STOP", "x");
+        b["candidates"] = Value::Null;
+        b["usageMetadata"] = json!({"promptTokenCount":"3","candidatesTokenCount":2});
+        let s = MockServer::start().await;
+        serve(&s, 200, b).await;
+        let (a, ledger) = adapter(&s, 10_000_000);
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_200_is_not_final_in_a_chain_but_does_not_become_an_answer() {
+        let s = MockServer::start().await;
+        serve_raw(&s, CHAT, 200, "not json".into()).await;
+        let (a, _) = adapter(&s, 10_000_000);
+        let next = ScriptedProvider::new("claude", Locality::Saas, &[RequestKind::TextGeneration]);
+        let chain: Vec<Arc<dyn ProviderAdapter>> = vec![Arc::new(a), next.clone()];
+        let policy = Policy {
+            version: 1,
+            rules: vec![Rule::allow("all", ProviderMatch::Any, &[])],
+        };
+        let label = Label::new(
+            SourceKind::HouseholdFile,
+            &["notes"],
+            &[Subject::person("a", AgeBand::Adult)],
+        );
+        let (reply, _) = run_chain(
+            &chain,
+            &policy,
+            &label,
+            &text("q"),
+            &ChainConfig::new(Purpose::Answer, 2),
+            &VecSink::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next.calls(),
+            1,
+            "the bad reply was an error, so the chain went on"
+        );
+        assert!(matches!(reply.output, Output::Text(_)));
+    }
+
+    /// Every legitimate reply shape still parses: nothing above is stricter than the documented reply.
+    #[tokio::test]
+    async fn the_legitimate_reply_shapes_still_succeed() {
+        let cand = |c: Value| json!({"candidates":[c],"usageMetadata":{}});
+        let cases: Vec<(&str, Value, &str, FinishReason)> = vec![
+            ("STOP", ok("STOP", "hello"), "hello", FinishReason::Stop),
+            (
+                "MAX_TOKENS",
+                ok("MAX_TOKENS", "cut"),
+                "cut",
+                FinishReason::Length,
+            ),
+            (
+                "SAFETY with text",
+                ok("SAFETY", "x"),
+                "x",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "SAFETY with empty text",
+                ok("SAFETY", ""),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "SAFETY with no content at all (Gemini omits it)",
+                cand(json!({"finishReason":"SAFETY","index":0})),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "RECITATION with an empty content object",
+                cand(json!({"content":{"role":"model"},"finishReason":"RECITATION"})),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "MAX_TOKENS spent on thinking: content without parts",
+                cand(json!({"content":{"role":"model"},"finishReason":"MAX_TOKENS"})),
+                "",
+                FinishReason::Length,
+            ),
+            (
+                "a function call and no text",
+                cand(
+                    json!({"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"STOP"}),
+                ),
+                "",
+                FinishReason::ToolCalls,
+            ),
+            (
+                "thought parts, text parts and a part of another kind",
+                cand(
+                    json!({"content":{"parts":[{"text":"hm","thought":true},{"text":"a"},{"inlineData":{"mimeType":"x","data":"y"}},{"text":"b"}]},"finishReason":"STOP"}),
+                ),
+                "ab",
+                FinishReason::Stop,
+            ),
+            (
+                "the prompt was blocked: no candidates at all",
+                json!({"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":5}}),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "the prompt was blocked: an empty candidates array",
+                json!({"candidates":[],"promptFeedback":{"blockReason":"OTHER"}}),
+                "",
+                FinishReason::ContentFilter,
+            ),
+        ];
+        for (what, body, want_text, want_finish) in cases {
+            let s = MockServer::start().await;
+            serve(&s, 200, body).await;
+            let (a, _) = adapter(&s, 10_000_000);
+            let r = a
+                .call(&text("hi"))
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(
+                (out(&r), r.finish),
+                (want_text.to_string(), want_finish),
+                "{what}"
+            );
         }
     }
 }
