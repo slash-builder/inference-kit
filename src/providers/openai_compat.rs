@@ -816,7 +816,10 @@ impl OpenAiCompatAdapter {
             output: Output::Embeddings(EmbeddingResponse {
                 vectors,
                 dimensions,
-                prompt_tokens: resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as u32,
+                prompt_tokens: resp["usage"]["prompt_tokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(u32::MAX as u64) as u32,
                 inference_ms: 0,
                 model_version: served.clone(),
                 session_id: Default::default(),
@@ -2122,6 +2125,51 @@ mod tests {
         let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
         a.call(&text("hi")).await.unwrap();
         assert_eq!(ledger.spent(), chat_worst());
+    }
+
+    /// The token counts are the server's. Before the cost saturated, `u64::MAX` of each wrapped the cost to a few micro-dollars in a
+    /// release build (spent 3 against a reservation of 101) and panicked in a debug build.
+    #[tokio::test]
+    async fn absurd_reported_chat_counts_saturate_the_cost_and_never_settle_below_the_reservation()
+    {
+        let s = MockServer::start().await;
+        serve(&s, 200, chat_reporting_both(u64::MAX, u64::MAX)).await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+        let r = a.call(&text("hi")).await.unwrap();
+        assert!(ledger.spent() >= chat_worst());
+        assert_eq!((ledger.spent(), ledger.remaining()), (u64::MAX, 0));
+        match &r.output {
+            Output::Text(t) => assert_eq!(
+                (t.total_tokens, t.prompt_tokens, t.completion_tokens),
+                (u32::MAX, u32::MAX, u32::MAX)
+            ),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn absurd_reported_embedding_counts_saturate_the_cost_and_clamp_the_reply() {
+        for (reported, want_spent) in [(u64::MAX, u64::MAX), ((1u64 << 32) + 5, (1u64 << 32) + 5)] {
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/embeddings"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"data":[{"embedding":[1.0]}],"usage":{"prompt_tokens":reported}}),
+                ))
+                .mount(&s)
+                .await;
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = saas(&s, &ledger, PAID, Duration::from_secs(5)).unwrap();
+            let r = a.call(&embed_req(&["a"])).await.unwrap();
+            assert!(ledger.spent() >= embed_worst(&ledger, &["a"]), "{reported}");
+            assert_eq!(ledger.spent(), want_spent, "{reported}");
+            match &r.output {
+                // 2^32 + 5 used to be truncated to 5
+                Output::Embeddings(e) => assert_eq!(e.prompt_tokens, u32::MAX, "{reported}"),
+                o => panic!("{o:?}"),
+            }
+        }
     }
 
     #[tokio::test]

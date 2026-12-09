@@ -377,9 +377,13 @@ impl ProviderAdapter for AnthropicAdapter {
         Ok(ProviderReply {
             output: Output::Text(InferenceResponse {
                 completion,
-                total_tokens: (usage.input_tokens + usage.output_tokens) as u32,
-                prompt_tokens: usage.input_tokens as u32,
-                completion_tokens: usage.output_tokens as u32,
+                // the counts are the server's: clamped, never wrapped or truncated
+                total_tokens: usage
+                    .input_tokens
+                    .saturating_add(usage.output_tokens)
+                    .min(u32::MAX as u64) as u32,
+                prompt_tokens: usage.input_tokens.min(u32::MAX as u64) as u32,
+                completion_tokens: usage.output_tokens.min(u32::MAX as u64) as u32,
                 inference_ms: 0,
                 model_version: served.clone(),
                 quantization: "n/a (cloud)".into(),
@@ -893,6 +897,28 @@ mod tests {
             "unknown usage is charged at the worst case, not at zero"
         );
         assert_eq!(ledger.available(), 10_000_000 - worst_for_hi());
+    }
+
+    /// The token counts are the server's: absurd ones saturate the cost (never a wrap to a few micro-dollars, never a panic) and are
+    /// clamped in the reply.
+    #[tokio::test]
+    async fn absurd_reported_counts_saturate_the_cost_and_never_settle_below_the_reservation() {
+        let s = MockServer::start().await;
+        let mut b = ok_body("end_turn", "hello");
+        b["usage"] = json!({"input_tokens": u64::MAX, "output_tokens": u64::MAX,
+                            "cache_read_input_tokens": u64::MAX, "cache_creation_input_tokens": u64::MAX});
+        serve(&s, 200, b).await;
+        let (a, ledger) = adapter(&s, 10_000_000);
+        let r = a.call(&req("hi")).await.unwrap();
+        assert!(ledger.spent() >= worst_for_hi());
+        assert_eq!((ledger.spent(), ledger.remaining()), (u64::MAX, 0));
+        match &r.output {
+            Output::Text(t) => assert_eq!(
+                (t.total_tokens, t.prompt_tokens, t.completion_tokens),
+                (u32::MAX, u32::MAX, u32::MAX)
+            ),
+            o => panic!("{o:?}"),
+        }
     }
 
     #[tokio::test]

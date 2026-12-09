@@ -303,7 +303,8 @@ impl InferenceService for ClaudeProxyInferenceService {
 
         Ok(InferenceResponse {
             completion,
-            total_tokens: usage.input_tokens + usage.output_tokens,
+            // the counts are the server's: saturate, never overflow (a panic in debug, a wrap in release)
+            total_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
             prompt_tokens: usage.input_tokens,
             completion_tokens: usage.output_tokens,
             inference_ms,
@@ -516,6 +517,27 @@ mod tests {
         assert_eq!(response.model_version, "claude-sonnet-4-5");
         assert_eq!(response.quantization, "n/a (cloud proxy)");
         assert!(!response.request_id.is_empty());
+    }
+
+    /// The counts are the server's: a total that does not fit a `u32` saturates (the `+` panicked in debug and wrapped in release).
+    #[tokio::test]
+    async fn reported_counts_whose_sum_overflows_saturate_the_total() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{"type": "text", "text": "x"}],
+                "usage": {"input_tokens": u32::MAX, "output_tokens": 8}
+            })))
+            .mount(&mock_server)
+            .await;
+        let response = service_for(&mock_server, "sk-test-key")
+            .infer(params("q"))
+            .await
+            .expect("infer should succeed");
+        assert_eq!(response.total_tokens, u32::MAX);
+        assert_eq!(response.prompt_tokens, u32::MAX);
+        assert_eq!(response.completion_tokens, 8);
     }
 
     #[tokio::test]
