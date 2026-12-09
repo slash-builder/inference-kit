@@ -387,33 +387,21 @@ impl GeminiAdapter {
         };
         // the batch endpoint reports no usage: the reserved estimate (input at the input rate) is what is charged
         self.budget.ledger.settle_reserved(reservation);
-        let mut vectors: Vec<Vec<f32>> = resp["embeddings"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|e| {
-                        e["values"]
-                            .as_array()
-                            .map(|v| {
-                                v.iter()
-                                    .filter_map(Value::as_f64)
-                                    .map(|x| x as f32)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // fails closed: a missing or non-array `embeddings`, an entry without a `values` array, or any element that is not a finite number
+        // is `InvalidResponse`, as is a count or an empty vector that does not match the request
+        let mut vectors: Vec<Vec<f32>> = resp
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .ok_or(ProviderError::InvalidResponse)?
+            .iter()
+            .map(|e| super::finite_f32_vector(e.get("values").unwrap_or(&Value::Null)))
+            .collect::<Result<_, _>>()?;
         if vectors.len() != p.inputs.len() || vectors.iter().any(Vec::is_empty) {
-            return Err(ProviderError::Other);
+            return Err(ProviderError::InvalidResponse);
         }
         if p.normalize {
             for v in &mut vectors {
-                let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if n > 0.0 {
-                    v.iter_mut().for_each(|x| *x /= n);
-                }
+                super::normalize_in_place(v)?;
             }
         }
         let dimensions = vectors.first().map_or(0, Vec::len);
@@ -1067,7 +1055,10 @@ mod tests {
             session_id: None,
             request_id: None,
         });
-        assert_eq!(a2.call(&two).await.unwrap_err(), ProviderError::Other);
+        assert_eq!(
+            a2.call(&two).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
     }
 
     #[test]
@@ -2117,5 +2108,117 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------------------------------------------ embeddings
+
+    async fn embed_with(reply: &str) -> (Result<ProviderReply, ProviderError>, Arc<Ledger>) {
+        embed_with_n(reply, false, &["a"]).await
+    }
+    async fn embed_with_n(
+        reply: &str,
+        normalize: bool,
+        inputs: &[&str],
+    ) -> (Result<ProviderReply, ProviderError>, Arc<Ledger>) {
+        let s = MockServer::start().await;
+        serve_raw(&s, EMBED, 200, reply.to_string()).await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+        let mut r = embed_req(inputs);
+        if let Request::Embedding(p) = &mut r {
+            p.normalize = normalize;
+        }
+        (a.call(&r).await, ledger)
+    }
+    fn vectors_of(r: ProviderReply) -> Vec<Vec<f32>> {
+        match r.output {
+            Output::Embeddings(e) => e.vectors,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_embedding_reply_is_invalid_never_a_short_vector() {
+        let cases = [
+            ("empty object", r#"{}"#),
+            ("embeddings not an array", r#"{"embeddings":{}}"#),
+            ("embeddings null", r#"{"embeddings":null}"#),
+            ("no values", r#"{"embeddings":[{"x":1}]}"#),
+            ("values a string", r#"{"embeddings":[{"values":"1,2"}]}"#),
+            ("values null", r#"{"embeddings":[{"values":null}]}"#),
+            (
+                "a string element",
+                r#"{"embeddings":[{"values":[1.0,"2"]}]}"#,
+            ),
+            (
+                "a null element",
+                r#"{"embeddings":[{"values":[1.0,null]}]}"#,
+            ),
+            (
+                "a bool element",
+                r#"{"embeddings":[{"values":[1.0,true]}]}"#,
+            ),
+            (
+                "a nested element",
+                r#"{"embeddings":[{"values":[1.0,[2.0]]}]}"#,
+            ),
+            // finite as an f64, infinity as an f32
+            ("f32 overflow", r#"{"embeddings":[{"values":[1.0,1e308]}]}"#),
+            ("empty vector", r#"{"embeddings":[{"values":[]}]}"#),
+            ("wrong count", r#"{"embeddings":[]}"#),
+            ("truncated", r#"{"embeddings":[{"values":[1.0,"#),
+            ("not json", "hello"),
+        ];
+        for (what, body) in cases {
+            let (r, ledger) = embed_with(body).await;
+            assert_eq!(r.unwrap_err(), ProviderError::InvalidResponse, "{what}");
+            assert!(
+                ledger.spent() > 0,
+                "{what}: the reply was answered, so it is charged"
+            );
+        }
+        // one bad vector in a batch spoils the batch
+        let (r, _) = embed_with_n(
+            r#"{"embeddings":[{"values":[1.0]},{"values":[1.0,"x"]}]}"#,
+            false,
+            &["a", "b"],
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), ProviderError::InvalidResponse);
+        // a good one still passes, exactly
+        let (r, _) = embed_with(r#"{"embeddings":[{"values":[0.5,-2.0,0.0]}]}"#).await;
+        assert_eq!(vectors_of(r.unwrap()), vec![vec![0.5, -2.0, 0.0]]);
+    }
+
+    /// The sum of squares of `[1e20, 2e20, 3.0]` overflows an `f32` (1e40 > 3.4e38), which used to give an all-zero vector as a success.
+    #[tokio::test]
+    async fn normalising_large_components_is_correct_not_all_zeros() {
+        let (r, _) = embed_with_n(
+            r#"{"embeddings":[{"values":[1e20,2e20,3.0]}]}"#,
+            true,
+            &["a"],
+        )
+        .await;
+        let v = vectors_of(r.unwrap()).remove(0);
+        let norm = (1e40f64 + 4e40 + 9.0).sqrt();
+        let want = [1e20 / norm, 2e20 / norm, 3.0 / norm];
+        for (got, want) in v.iter().zip(want) {
+            assert!(
+                (f64::from(*got) - want).abs() <= want * 1e-6,
+                "{v:?} vs {want:?}"
+            );
+        }
+        // small components used to underflow the f32 sum to zero and be returned unscaled
+        let (r, _) =
+            embed_with_n(r#"{"embeddings":[{"values":[1e-30,1e-30]}]}"#, true, &["a"]).await;
+        let v = vectors_of(r.unwrap()).remove(0);
+        assert!(
+            v.iter()
+                .all(|x| (x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6),
+            "{v:?}"
+        );
+        // a genuinely zero vector stays zero
+        let (r, _) = embed_with_n(r#"{"embeddings":[{"values":[0.0,0.0]}]}"#, true, &["a"]).await;
+        assert_eq!(vectors_of(r.unwrap()), vec![vec![0.0, 0.0]]);
     }
 }

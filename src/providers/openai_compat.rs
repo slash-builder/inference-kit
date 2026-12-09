@@ -979,10 +979,7 @@ impl OpenAiCompatAdapter {
         }
         if p.normalize {
             for v in &mut vectors {
-                let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if n > 0.0 {
-                    v.iter_mut().for_each(|x| *x /= n);
-                }
+                super::normalize_in_place(v)?;
             }
         }
         let served = resp["model"].as_str().unwrap_or(model).to_string();
@@ -1196,24 +1193,11 @@ fn chat_answer(resp: &Value) -> Result<(FinishReason, String), ProviderError> {
 /// on a missing or non-array `data`, an entry without an `embedding` array, or any element that is not a finite number: a vector is never
 /// silently shortened.
 fn embedding_vectors(resp: &Value) -> Result<Vec<Vec<f32>>, ProviderError> {
-    let bad = || ProviderError::InvalidResponse;
     resp.get("data")
         .and_then(Value::as_array)
-        .ok_or_else(bad)?
+        .ok_or(ProviderError::InvalidResponse)?
         .iter()
-        .map(|d| {
-            d.get("embedding")
-                .and_then(Value::as_array)
-                .ok_or_else(bad)?
-                .iter()
-                .map(|x| {
-                    x.as_f64()
-                        .map(|f| f as f32)
-                        .filter(|f| f.is_finite())
-                        .ok_or_else(bad)
-                })
-                .collect()
-        })
+        .map(|d| super::finite_f32_vector(d.get("embedding").unwrap_or(&Value::Null)))
         .collect()
 }
 
@@ -5032,5 +5016,49 @@ mod tests {
         assert!(!closes_unopened_think_block("The closing tag is </think>."));
         assert!(!closes_unopened_think_block("<think>\n</think>\nas a pair"));
         assert!(!closes_unopened_think_block("no tags at all"));
+    }
+
+    /// The sum of squares of `[1e20, 2e20, 3.0]` overflows an `f32` (1e40 > 3.4e38), which used to give an all-zero vector as a success.
+    #[tokio::test]
+    async fn normalising_large_or_small_components_is_correct_not_all_zeros() {
+        async fn normalised(values: &str) -> Vec<f32> {
+            let s = MockServer::start().await;
+            serve_raw(
+                &s,
+                "/v1/embeddings",
+                200,
+                format!(r#"{{"data":[{{"embedding":{values}}}]}}"#),
+            )
+            .await;
+            let mut c = cfg(&s);
+            c.embedding_model = Some("e".into());
+            let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+            let Request::Embedding(mut p) = embed_req(&["q"]) else {
+                unreachable!()
+            };
+            p.normalize = true;
+            match a.call(&Request::Embedding(p)).await.unwrap().output {
+                Output::Embeddings(e) => e.vectors.into_iter().next().unwrap(),
+                o => panic!("{o:?}"),
+            }
+        }
+        let v = normalised("[1e20,2e20,3.0]").await;
+        let norm = (1e40f64 + 4e40 + 9.0).sqrt();
+        let want = [1e20 / norm, 2e20 / norm, 3.0 / norm];
+        for (got, want) in v.iter().zip(want) {
+            assert!(
+                (f64::from(*got) - want).abs() <= want * 1e-6,
+                "{v:?} vs {want:?}"
+            );
+        }
+        // small components used to underflow the f32 sum to zero and be returned unscaled
+        let v = normalised("[1e-30,1e-30]").await;
+        assert!(
+            v.iter()
+                .all(|x| (x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6),
+            "{v:?}"
+        );
+        // a genuinely zero vector stays zero
+        assert_eq!(normalised("[0.0,0.0]").await, vec![0.0, 0.0]);
     }
 }

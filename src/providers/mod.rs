@@ -303,6 +303,48 @@ pub(crate) async fn read_capped(
     Ok(Some(buf))
 }
 
+/// An embedding vector from a JSON array of numbers. **Fails closed** ([`crate::provider::ProviderError::InvalidResponse`]): not an array,
+/// or any element that is not a number, or one that is not finite as an `f32` (a finite `f64` such as `1e308` becomes infinity on the
+/// cast). A vector is never silently shortened or given an infinity.
+#[cfg(any(feature = "provider-openai-compat", feature = "provider-gemini"))]
+pub(crate) fn finite_f32_vector(
+    values: &serde_json::Value,
+) -> Result<Vec<f32>, crate::provider::ProviderError> {
+    let bad = || crate::provider::ProviderError::InvalidResponse;
+    values
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .map(|f| f as f32)
+                .filter(|f| f.is_finite())
+                .ok_or_else(bad)
+        })
+        .collect()
+}
+
+/// Scale `v` to unit length. The norm is computed in `f64`: the sum of squares of finite `f32`s overflows `f32` for components of about
+/// `1e19` and up (and underflows to zero for about `1e-23` and down), which used to turn a valid vector into all zeros (or leave it
+/// unscaled). A genuinely zero vector stays zero. A norm that is still not finite (a NaN or infinite component) is
+/// [`crate::provider::ProviderError::InvalidResponse`], never a vector of zeros.
+#[cfg(any(feature = "provider-openai-compat", feature = "provider-gemini"))]
+pub(crate) fn normalize_in_place(v: &mut [f32]) -> Result<(), crate::provider::ProviderError> {
+    let norm = v
+        .iter()
+        .map(|x| f64::from(*x) * f64::from(*x))
+        .sum::<f64>()
+        .sqrt();
+    if !norm.is_finite() {
+        return Err(crate::provider::ProviderError::InvalidResponse);
+    }
+    if norm > 0.0 {
+        v.iter_mut()
+            .for_each(|x| *x = (f64::from(*x) / norm) as f32);
+    }
+    Ok(())
+}
+
 /// Helpers for the adapters' tests.
 #[cfg(all(
     test,
@@ -583,5 +625,55 @@ mod tests {
             Err(ConfigError::UnpricedProvider)
         );
         assert_eq!(validate_pricing(&p, &[Embedding]), Ok(()));
+    }
+
+    #[cfg(any(feature = "provider-openai-compat", feature = "provider-gemini"))]
+    #[test]
+    fn normalising_scales_in_f64_and_refuses_a_norm_that_is_not_finite() {
+        use crate::provider::ProviderError;
+        let norm = (1e40f64 + 4e40 + 9.0).sqrt();
+        let mut v = [1e20f32, 2e20, 3.0];
+        normalize_in_place(&mut v).unwrap();
+        assert!((f64::from(v[1]) - 2e20 / norm).abs() < 1e-6, "{v:?}");
+        let mut zero = [0.0f32; 3];
+        normalize_in_place(&mut zero).unwrap();
+        assert_eq!(zero, [0.0; 3], "a zero vector stays zero");
+        // not reachable from a reply (the parser refuses non-finite elements) but the function does not rely on that
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut v = [1.0, bad, 2.0];
+            assert_eq!(
+                normalize_in_place(&mut v),
+                Err(ProviderError::InvalidResponse),
+                "{bad}"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "provider-openai-compat", feature = "provider-gemini"))]
+    #[test]
+    fn a_vector_with_any_element_that_is_not_a_finite_number_is_refused() {
+        use crate::provider::ProviderError;
+        use serde_json::json;
+        assert_eq!(
+            finite_f32_vector(&json!([1.0, -2, 0.5])),
+            Ok(vec![1.0, -2.0, 0.5])
+        );
+        for bad in [
+            json!([1.0, "2"]),
+            json!([1.0, null]),
+            json!([1.0, true]),
+            json!([1.0, [2.0]]),
+            json!([1.0, 1e308]),
+            json!([-1e308]),
+            json!("1,2"),
+            json!(null),
+            json!({}),
+        ] {
+            assert_eq!(
+                finite_f32_vector(&bad),
+                Err(ProviderError::InvalidResponse),
+                "{bad}"
+            );
+        }
     }
 }
