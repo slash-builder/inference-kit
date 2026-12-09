@@ -86,6 +86,12 @@ pub struct ClaudeProxyConfig {
     /// [`DEFAULT_BASE_URL`]. Exists so tests (and any future self-hosted
     /// proxy in front of Anthropic) can point this at something other than
     /// the real Anthropic API.
+    ///
+    /// Checked like the Anthropic provider adapter's: it must parse, be `http(s)` with no
+    /// user-info, query or fragment, and be **`https`** unless the host is a loopback IP literal
+    /// (`http://127.0.0.1:8080`, `http://[::1]:8080`; `localhost` is not excepted). Anything else
+    /// is [`AiKitError::InvalidParams`] from [`ClaudeProxyInferenceService::new`], because the
+    /// request carries the key and the prompt and plain http would hand both to anyone on the path.
     pub base_url: Option<String>,
 }
 
@@ -104,7 +110,8 @@ impl std::fmt::Debug for ClaudeProxyConfig {
 /// API. See module docs for scope, precedent, and the open-ruling caveat.
 pub struct ClaudeProxyInferenceService {
     api_key: String,
-    base_url: String,
+    /// The base URL as parsed and checked once at construction; request URLs are built from it, never from the configured string.
+    base: reqwest::Url,
     client: reqwest::Client,
 }
 
@@ -116,6 +123,9 @@ impl ClaudeProxyInferenceService {
     /// in the module doc: enabling `--features claude-proxy` alone cannot
     /// cause any prompt to leave the device, an explicit key is also
     /// required.
+    ///
+    /// Also fails with [`AiKitError::InvalidParams`] for a `base_url` that is not acceptable (see
+    /// [`ClaudeProxyConfig::base_url`]); the URL is not echoed in the error, as it may hold a credential.
     pub fn new(config: ClaudeProxyConfig) -> Result<Self> {
         if config.api_key.trim().is_empty() {
             return Err(AiKitError::InvalidParams {
@@ -124,6 +134,13 @@ impl ClaudeProxyInferenceService {
                     .to_string(),
             });
         }
+
+        let base = crate::remote_url::remote_base(config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL))
+            .map_err(|_| AiKitError::InvalidParams {
+                reason: "ClaudeProxyConfig.base_url must be an https URL with no user-info, query or \
+                         fragment (http is accepted only for a loopback IP literal such as 127.0.0.1)"
+                    .to_string(),
+            })?;
 
         // no redirects: the request carries the key and the prompt, and a redirect would replay both to wherever it points
         let client = reqwest::Client::builder()
@@ -136,9 +153,7 @@ impl ClaudeProxyInferenceService {
 
         Ok(Self {
             api_key: config.api_key,
-            base_url: config
-                .base_url
-                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+            base,
             client,
         })
     }
@@ -209,17 +224,21 @@ struct Usage {
     output_tokens: u32,
 }
 
-/// Anthropic's error response shape: `{"type":"error","error":{"type":"...","message":"..."}}`.
-#[derive(Debug, Deserialize)]
-struct AnthropicErrorBody {
-    error: AnthropicErrorDetail,
-}
+/// The most characters of the vendor's error type that are reported.
+const MAX_ERROR_TYPE_LEN: usize = 64;
 
-#[derive(Debug, Deserialize)]
-struct AnthropicErrorDetail {
-    #[serde(rename = "type")]
-    error_type: String,
-    message: String,
+/// The vendor's error TYPE token from an error response body (`{"type":"error","error":{"type":"authentication_error", ...}}`), if the body
+/// parses and has one that is a short ASCII identifier (letters, digits, `_`, `-`, `.`). Never the message and never any other part of the
+/// body: it can echo fragments of the prompt, and this text ends up in logs. A body that is not JSON, has no such field, or whose type is
+/// not an identifier (a vendor or a proxy putting free text there) yields `None`.
+fn error_type_token(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let t = v.get("error")?.get("type")?.as_str()?;
+    let ok = !t.is_empty()
+        && t.len() <= MAX_ERROR_TYPE_LEN
+        && t.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
+    ok.then(|| t.to_string())
 }
 
 #[async_trait]
@@ -245,7 +264,7 @@ impl InferenceService for ClaudeProxyInferenceService {
             }],
         };
 
-        let url = format!("{}/v1/messages", self.base_url);
+        let url = crate::remote_url::endpoint(&self.base, "/v1/messages");
 
         let start = std::time::Instant::now();
         let response = self.request(&url, &body)?.send().await.map_err(|e| {
@@ -266,12 +285,10 @@ impl InferenceService for ClaudeProxyInferenceService {
             })?;
 
         if !status.is_success() {
-            let reason = match serde_json::from_slice::<AnthropicErrorBody>(&bytes) {
-                Ok(err_body) => format!(
-                    "HTTP {status}: {} — {}",
-                    err_body.error.error_type, err_body.error.message
-                ),
-                Err(_) => format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes)),
+            // the status, and the vendor's error type when there is one: never the message or the raw body, which can carry the prompt
+            let reason = match error_type_token(&bytes) {
+                Some(kind) => format!("HTTP {status}: {kind}"),
+                None => format!("HTTP {status}"),
             };
             return Err(AiKitError::RemoteBackendError {
                 backend: "claude".to_string(),
@@ -476,7 +493,7 @@ mod tests {
             base_url: None,
         })
         .unwrap();
-        assert_eq!(service.base_url, DEFAULT_BASE_URL);
+        assert_eq!(service.base.as_str(), "https://api.anthropic.com/");
     }
 
     #[tokio::test]
@@ -596,11 +613,214 @@ mod tests {
         match err {
             AiKitError::RemoteBackendError { backend, reason } => {
                 assert_eq!(backend, "claude");
-                assert!(reason.contains("authentication_error"));
-                assert!(reason.contains("invalid x-api-key"));
+                assert!(reason.contains("401"), "{reason}");
+                assert!(reason.contains("authentication_error"), "{reason}");
+                assert!(!reason.contains("invalid x-api-key"), "{reason}");
             }
             other => panic!("expected RemoteBackendError, got {other:?}"),
         }
+    }
+
+    const CANARY: &str = "CANARY-PROMPT-FRAGMENT-7f3a";
+
+    /// What an error from `infer()` shows to a reader of logs: its `Display` and its `Debug`.
+    fn shown(err: &AiKitError) -> String {
+        format!("{err} | {err:?}")
+    }
+
+    /// An error body may echo the prompt (a message such as "your prompt ... is too long", a gateway's HTML page): none of it may reach the
+    /// error, whatever the shape of the body. Only the status and the vendor's error type may.
+    #[tokio::test]
+    async fn an_upstream_error_body_never_reaches_the_error() {
+        let bodies: Vec<(u16, Vec<u8>, &str)> = vec![
+            // the vendor's shape: type reported, message dropped
+            (
+                400,
+                serde_json::to_vec(
+                    &json!({"type":"error","error":{"type":"invalid_request_error",
+                    "message": format!("prompt: {CANARY}")}}),
+                )
+                .unwrap(),
+                "invalid_request_error",
+            ),
+            // the shape without a message, with other fields that echo the prompt
+            (
+                429,
+                serde_json::to_vec(&json!({"error":{"type":"rate_limit_error"},"echo":CANARY}))
+                    .unwrap(),
+                "rate_limit_error",
+            ),
+            // not JSON at all
+            (
+                502,
+                format!("<html>bad gateway for {CANARY}</html>").into_bytes(),
+                "",
+            ),
+            // JSON without an error type
+            (
+                500,
+                serde_json::to_vec(&json!({"message": CANARY})).unwrap(),
+                "",
+            ),
+            // a type that is free text, not an identifier: not reported
+            (
+                400,
+                serde_json::to_vec(&json!({"error":{"type": format!("bad prompt {CANARY}"),
+                    "message": CANARY}}))
+                .unwrap(),
+                "",
+            ),
+            // a type that is an identifier but long enough to carry text: not reported
+            (
+                400,
+                serde_json::to_vec(&json!({"error":{"type": CANARY.repeat(4)}})).unwrap(),
+                "",
+            ),
+            // a type that is not a string
+            (
+                400,
+                serde_json::to_vec(&json!({"error":{"type": [CANARY]}})).unwrap(),
+                "",
+            ),
+        ];
+        for (status, body, token) in bodies {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(body.clone()))
+                .mount(&mock_server)
+                .await;
+            let err = service_for(&mock_server, "sk-test-key")
+                .infer(params("a private prompt"))
+                .await
+                .expect_err("non-2xx should error");
+            let text = shown(&err);
+            assert!(
+                !text.contains(CANARY),
+                "{}: {text}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(text.contains(&status.to_string()), "{text}");
+            match err {
+                AiKitError::RemoteBackendError { backend, reason } => {
+                    assert_eq!(backend, "claude");
+                    // exactly the status (and the type when it is a short identifier), nothing else
+                    let expected = if token.is_empty() {
+                        format!("HTTP {}", ResponseStatus(status))
+                    } else {
+                        format!("HTTP {}: {token}", ResponseStatus(status))
+                    };
+                    assert_eq!(reason, expected);
+                }
+                other => panic!("expected RemoteBackendError, got {other:?}"),
+            }
+        }
+    }
+
+    /// `reqwest::StatusCode`'s `Display` ("429 Too Many Requests"), for the expected text above.
+    struct ResponseStatus(u16);
+    impl std::fmt::Display for ResponseStatus {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", reqwest::StatusCode::from_u16(self.0).unwrap())
+        }
+    }
+
+    #[test]
+    fn the_error_type_is_reported_only_as_a_short_ascii_identifier() {
+        let body = |t: &str| serde_json::to_vec(&json!({"error":{"type":t}})).unwrap();
+        assert_eq!(
+            error_type_token(&body("overloaded_error")).as_deref(),
+            Some("overloaded_error")
+        );
+        assert_eq!(
+            error_type_token(&body("a.b-c_9")).as_deref(),
+            Some("a.b-c_9")
+        );
+        for bad in [
+            "",
+            "has space",
+            "new\nline",
+            "caf\u{e9}",
+            "quote\"",
+            &"x".repeat(MAX_ERROR_TYPE_LEN + 1),
+        ] {
+            assert_eq!(error_type_token(&body(bad)), None, "{bad:?}");
+        }
+        assert_eq!(
+            error_type_token(&body(&"x".repeat(MAX_ERROR_TYPE_LEN))).map(|t| t.len()),
+            Some(MAX_ERROR_TYPE_LEN)
+        );
+        assert_eq!(error_type_token(b"not json"), None);
+        assert_eq!(error_type_token(b"[]"), None);
+        assert_eq!(error_type_token(br#"{"error":"x"}"#), None);
+    }
+
+    fn config_with(base_url: &str) -> Result<ClaudeProxyInferenceService> {
+        ClaudeProxyInferenceService::new(ClaudeProxyConfig {
+            api_key: "sk-test".to_string(),
+            base_url: Some(base_url.to_string()),
+        })
+    }
+
+    /// The key and the prompt must not cross a network in the clear, and the URL must be the one that was checked.
+    #[test]
+    fn a_base_url_that_is_not_https_or_not_plain_is_refused() {
+        for bad in [
+            "http://api.anthropic.com",
+            "http://example.com:8080",
+            "http://localhost:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://10.0.0.5:8080",
+            "ftp://api.anthropic.com",
+            "https://user:pw@api.anthropic.com",
+            "https://api.anthropic.com?x=1",
+            "https://api.anthropic.com#frag",
+            "https://127.0.0.1@evil.example",
+            "not a url",
+            "",
+        ] {
+            assert!(
+                matches!(config_with(bad), Err(AiKitError::InvalidParams { .. })),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn https_and_a_loopback_ip_literal_are_accepted() {
+        for ok in [
+            "https://api.anthropic.com",
+            "https://gateway.example.com:8443/anthropic",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2",
+            "http://[::1]:8080",
+        ] {
+            assert!(config_with(ok).is_ok(), "{ok:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn a_refused_base_url_is_not_echoed_in_the_error() {
+        let err = config_with("https://user:CANARY-SECRET@api.anthropic.com")
+            .err()
+            .expect("user-info is refused");
+        assert!(!shown(&err).contains("CANARY-SECRET"), "{}", shown(&err));
+    }
+
+    /// The request URL is built from the parsed base, so a trailing slash does not double and a path prefix is kept.
+    #[tokio::test]
+    async fn the_request_url_is_built_from_the_parsed_base() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/proxy/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let service = config_with(&format!("{}/proxy/", mock_server.uri())).unwrap();
+        service.infer(params("q")).await.expect("should reach it");
     }
 
     #[tokio::test]

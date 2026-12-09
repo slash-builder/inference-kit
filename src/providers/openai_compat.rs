@@ -23,7 +23,9 @@
 //! such a provider as [`Locality::Saas`] (so the egress policy needs an explicit allow rule for it, default deny), labels such models
 //! Saas when listing them ([`OpenAiCompatAdapter::model_locality`], [`OpenAiCompatAdapter::list_models_with_locality`]), and **refuses
 //! to send** to one ([`ProviderError::EgressRefused`]) unless the caller opted in with
-//! [`OpenAiCompatAdapter::allow_remote_proxied_models`], which it should do only when its egress policy holds such a rule.
+//! [`OpenAiCompatAdapter::allow_remote_proxied_models`], which it should do only when its egress policy holds such a rule. The opt-in takes
+//! a spend [`Budget`]: a call to a proxied model reserves and settles through its ledger like a Saas call, and a call to a local model on
+//! the same adapter is not charged to it.
 //!
 //! **Such models are recognised by name only** ([`crate::egress::is_remote_proxied_model`]: Ollama's `:cloud` and `-cloud` tags). A
 //! cloud model copied or aliased under another name (`ollama cp`, a Modelfile `FROM x:cloud`) is **not** recognised: the adapter treats
@@ -70,8 +72,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{check_remote_scheme, check_shape, host_of, parse_base};
 pub use super::{Budget, ConfigError};
+use crate::remote_url::{check_remote_scheme, check_shape, host_of, parse_base};
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatConfig {
@@ -194,8 +196,10 @@ pub struct OpenAiCompatAdapter {
     creds: Option<Arc<dyn CredentialSource>>,
     budget: Option<Budget>,
     http: reqwest::Client,
-    /// Has the caller opted in to sending to a remote-proxied model through a Device or Home address? Default `false`.
-    allow_remote_proxied: bool,
+    /// The spend budget of a caller that opted in to sending to a remote-proxied model through a Device or Home address
+    /// ([`OpenAiCompatAdapter::allow_remote_proxied_models`]). `None` (the default) means no opt-in: such a model is refused. It meters
+    /// only calls to a proxied model; calls to a local model on the same adapter use `budget`, as before.
+    proxied_budget: Option<Budget>,
 }
 
 impl fmt::Debug for OpenAiCompatAdapter {
@@ -465,18 +469,30 @@ impl OpenAiCompatAdapter {
             creds,
             budget,
             http,
-            allow_remote_proxied: false,
+            proxied_budget: None,
         })
     }
 
     /// Opt in to sending to a [remote-proxied](crate::egress::is_remote_proxied_model) model (an Ollama `:cloud` model) through this Device or Home
     /// provider. Without it every such request is refused with [`ProviderError::EgressRefused`] before anything is sent.
     ///
+    /// The opt-in **must come with a spend `budget`**: a call to a proxied model is paid for by a third party like any other remote call, so
+    /// it reserves from `budget.ledger` before it is sent and settles from the reply's usage afterwards, exactly as a [`Locality::Saas`]
+    /// provider's call does. The prices are validated the way [`OpenAiCompatAdapter::new`] validates a remote provider's (text needs an
+    /// input and an output rate; embeddings, when configured, need the input rate), and a zero rate is [`ConfigError::UnpricedProvider`].
+    /// Calls to a local model on the same adapter are **not** charged to `budget` (they use the budget given to `new`, if any).
+    ///
     /// This does **not** make the provider local: it is still reported as [`Locality::Saas`], so through
     /// [`crate::provider::run_chain`] the egress policy must also hold an explicit allow rule for it. Call this only when it does.
-    pub fn allow_remote_proxied_models(mut self) -> Self {
-        self.allow_remote_proxied = true;
-        self
+    ///
+    /// On a provider that already leaves the home ([`Locality::Saas`], [`Locality::Unspecified`]) there is nothing to opt in to, and its own
+    /// budget (required by `new`) meters every call; `budget` is then ignored.
+    pub fn allow_remote_proxied_models(mut self, budget: Budget) -> Result<Self, ConfigError> {
+        budget.validate(&self.info.kinds)?;
+        if !self.cfg.locality.leaves_home() {
+            self.proxied_budget = Some(budget);
+        }
+        Ok(self)
     }
 
     /// Where content sent to `model_id` through this provider goes: [`Locality::Saas`] for a remote-proxied model on a Device or Home
@@ -485,12 +501,19 @@ impl OpenAiCompatAdapter {
         effective_locality(self.cfg.locality, model_id)
     }
 
-    /// Refuse, before anything is reserved or sent, a model whose content would leave the home through a provider declared local.
-    fn check_model_stays_home(&self, model_id: &str) -> Result<(), ProviderError> {
-        if self.model_locality(model_id) != self.cfg.locality && !self.allow_remote_proxied {
-            return Err(ProviderError::EgressRefused);
+    /// The budget that meters a call to `model_id`, or a refusal. A model whose content would leave the home through a provider declared
+    /// local is refused ([`ProviderError::EgressRefused`]) unless the caller opted in, and then it is metered by the opt-in's budget, so
+    /// every call whose computed locality leaves the home has one. Any other model uses the adapter's own budget, if it has one. Decided
+    /// before anything is reserved or sent.
+    fn budget_for(&self, model_id: &str) -> Result<Option<&Budget>, ProviderError> {
+        if self.model_locality(model_id) != self.cfg.locality {
+            return self
+                .proxied_budget
+                .as_ref()
+                .map(Some)
+                .ok_or(ProviderError::EgressRefused);
         }
-        Ok(())
+        Ok(self.budget.as_ref())
     }
 
     /// The URL of an endpoint, derived from the base URL that was parsed and classified when the adapter was built: the scheme, host and
@@ -819,7 +842,7 @@ impl OpenAiCompatAdapter {
         &self,
         p: &crate::types::InferenceParams,
     ) -> Result<ProviderReply, ProviderError> {
-        self.check_model_stays_home(&self.cfg.model)?;
+        let budget = self.budget_for(&self.cfg.model)?;
         let max_tokens = if p.max_tokens == 0 {
             self.cfg.default_max_tokens
         } else {
@@ -832,7 +855,7 @@ impl OpenAiCompatAdapter {
                 return Err(ProviderError::ContextOverflow);
             }
         }
-        let reservation = match &self.budget {
+        let reservation = match budget {
             Some(b) => Some(
                 b.ledger.reserve(
                     b.pricing
@@ -852,7 +875,7 @@ impl OpenAiCompatAdapter {
         let (sent, resp, received) = match self.post("/v1/chat/completions", &body).await {
             Ok(r) => r,
             Err(f) => {
-                if let (Some(b), Some(r)) = (&self.budget, reservation) {
+                if let (Some(b), Some(r)) = (budget, reservation) {
                     if f.maybe_billed {
                         b.ledger.settle_reserved(r);
                     } else {
@@ -867,7 +890,7 @@ impl OpenAiCompatAdapter {
             output_tokens: resp["usage"]["completion_tokens"].as_u64().unwrap_or(0),
             ..Usage::default()
         };
-        if let (Some(b), Some(r)) = (&self.budget, reservation) {
+        if let (Some(b), Some(r)) = (budget, reservation) {
             if resp["usage"]["prompt_tokens"].is_u64()
                 && resp["usage"]["completion_tokens"].is_u64()
             {
@@ -935,9 +958,9 @@ impl OpenAiCompatAdapter {
             .embedding_model
             .as_deref()
             .ok_or(ProviderError::Other)?;
-        self.check_model_stays_home(model)?;
+        let budget = self.budget_for(model)?;
         // a remote embedding call is paid for like a chat call: reserve first, refuse before sending if it does not fit
-        let reservation = match &self.budget {
+        let reservation = match budget {
             Some(b) => Some(b.ledger.reserve(b.embedding_worst_case(&p.inputs))?),
             None => None,
         };
@@ -950,7 +973,7 @@ impl OpenAiCompatAdapter {
         let (sent, resp, received) = match posted {
             Ok(r) => r,
             Err(f) => {
-                if let (Some(b), Some(r)) = (&self.budget, reservation) {
+                if let (Some(b), Some(r)) = (budget, reservation) {
                     if f.maybe_billed {
                         b.ledger.settle_reserved(r);
                     } else {
@@ -961,7 +984,7 @@ impl OpenAiCompatAdapter {
             }
         };
         // settle from the reply's usage when it has one, else at the reserved estimate
-        if let (Some(b), Some(r)) = (&self.budget, reservation) {
+        if let (Some(b), Some(r)) = (budget, reservation) {
             match resp["usage"]["prompt_tokens"].as_u64() {
                 Some(t) => b.ledger.settle(
                     r,
@@ -1075,7 +1098,7 @@ pub enum NotProbedReason {
     /// [`OpenAiCompatConfig::context_tokens`] is not set: there is no claim to check.
     NoDeclaredContext,
     /// The content would leave the home: a Saas or Unspecified provider, or a model a local server only proxies to a remote service
-    /// (even after [`OpenAiCompatAdapter::allow_remote_proxied_models`]). The probe would send filler to a third party, unmetered.
+    /// (even after [`OpenAiCompatAdapter::allow_remote_proxied_models`]). The probe would send filler to a third party.
     LeavesHome,
     /// The declared context is too small for a meaningful probe (under about 150 tokens).
     ContextTooSmall,
@@ -4014,6 +4037,16 @@ mod tests {
         OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap()
     }
 
+    /// A budget for a remote-proxied model's calls: `micro` micro-dollars at the `PAID` prices.
+    fn proxied_budget(micro: u64) -> (Arc<Ledger>, Budget) {
+        let ledger = Arc::new(Ledger::new(micro));
+        let b = Budget {
+            ledger: ledger.clone(),
+            pricing: PAID,
+        };
+        (ledger, b)
+    }
+
     #[tokio::test]
     async fn a_cloud_proxied_model_on_a_loopback_server_is_refused_before_anything_is_sent() {
         for model in CLOUD_IDS {
@@ -4063,6 +4096,175 @@ mod tests {
             assert_eq!(a.info().locality, Locality::Device, "{model}");
             assert_eq!(out(&a.call(&text("q")).await.unwrap()), "hi", "{model}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_opt_in_to_a_proxied_model_refuses_prices_that_cannot_cap_a_call() {
+        let s = MockServer::start().await;
+        for pricing in [
+            Pricing::default(),
+            Pricing {
+                input_micro_per_mtok: 1_000_000,
+                ..Pricing::default()
+            },
+            Pricing {
+                output_micro_per_mtok: 2_000_000,
+                ..Pricing::default()
+            },
+        ] {
+            let b = Budget {
+                ledger: Arc::new(Ledger::new(10_000_000)),
+                pricing,
+            };
+            assert!(
+                matches!(
+                    local_for(&s, Locality::Device, "kimi-k2.6:cloud")
+                        .allow_remote_proxied_models(b),
+                    Err(ConfigError::UnpricedProvider)
+                ),
+                "{pricing:?}"
+            );
+        }
+        // an embedding model on the adapter needs the input rate as well
+        let mut c = cfg(&s);
+        c.model = "kimi-k2.6:cloud".into();
+        c.embedding_model = Some("nomic-embed".into());
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+        let b = Budget {
+            ledger: Arc::new(Ledger::new(10_000_000)),
+            pricing: Pricing {
+                output_micro_per_mtok: 2_000_000,
+                ..Pricing::default()
+            },
+        };
+        assert!(matches!(
+            a.allow_remote_proxied_models(b),
+            Err(ConfigError::UnpricedProvider)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_proxied_model_without_the_opt_in_is_still_refused_and_nothing_is_charged() {
+        let s = answering(chat_ok("leaked", "stop")).await;
+        let a = local_for(&s, Locality::Home, "kimi-k2.6:cloud");
+        assert_eq!(
+            a.call(&text("q")).await.unwrap_err(),
+            ProviderError::EgressRefused
+        );
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_to_a_proxied_model_after_the_opt_in_is_reserved_settled_and_charged() {
+        for locality in [Locality::Device, Locality::Home] {
+            let s = answering(chat_ok("from the cloud", "stop")).await;
+            let (ledger, b) = proxied_budget(10_000_000);
+            let a = local_for(&s, locality, "kimi-k2.6:cloud")
+                .allow_remote_proxied_models(b)
+                .unwrap();
+            assert_eq!(a.info().locality, Locality::Saas);
+            let r = a.call(&text("hi")).await.unwrap();
+            assert_eq!(out(&r), "from the cloud");
+            // settled from the reply's usage (7 in, 3 out), not left reserved and not free
+            let cost = PAID.cost(&Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                ..Usage::default()
+            });
+            assert!(cost > 0);
+            assert_eq!(ledger.spent(), cost, "{locality:?}");
+            assert_eq!(ledger.available(), 10_000_000 - cost, "{locality:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_to_a_proxied_model_that_does_not_fit_the_budget_is_refused_before_it_is_sent() {
+        let s = answering(chat_ok("from the cloud", "stop")).await;
+        // one micro-dollar cannot cover the worst case of 50 output tokens
+        let (ledger, b) = proxied_budget(1);
+        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud")
+            .allow_remote_proxied_models(b)
+            .unwrap();
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::BudgetExceeded
+        );
+        assert!(s.received_requests().await.unwrap().is_empty());
+        assert_eq!(ledger.spent(), 0);
+        assert_eq!(ledger.available(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_to_a_proxied_model_releases_its_reservation() {
+        let s = MockServer::start().await;
+        serve(&s, 401, json!({"error":"no"})).await;
+        let (ledger, b) = proxied_budget(10_000_000);
+        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud")
+            .allow_remote_proxied_models(b)
+            .unwrap();
+        assert!(a.call(&text("hi")).await.is_err());
+        assert_eq!(ledger.spent(), 0);
+        assert_eq!(ledger.available(), 10_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_local_model_on_the_same_adapter_is_not_charged_to_the_opt_in_budget() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"embedding":[1.0,0.0]}],"usage":{"prompt_tokens":2000}}),
+            ))
+            .mount(&s)
+            .await;
+        serve(&s, 200, chat_ok("from the cloud", "stop")).await;
+        let mut c = cfg(&s);
+        c.model = "kimi-k2.6:cloud".into();
+        c.embedding_model = Some("nomic-embed".into());
+        let (ledger, b) = proxied_budget(10_000_000);
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy())
+            .unwrap()
+            .allow_remote_proxied_models(b)
+            .unwrap();
+        // the local embedding model answers and costs nothing, even with a usage figure that would cost money
+        let r = a.call(&embed_req(&["household note"])).await.unwrap();
+        assert!(matches!(r.output, Output::Embeddings(_)));
+        assert_eq!(ledger.spent(), 0);
+        assert_eq!(ledger.available(), 10_000_000);
+        // the proxied chat model on the same adapter is charged
+        a.call(&text("hi")).await.unwrap();
+        assert!(ledger.spent() > 0);
+    }
+
+    #[tokio::test]
+    async fn a_proxied_embedding_model_after_the_opt_in_is_charged_and_the_local_chat_model_is_not()
+    {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":[{"embedding":[1.0,0.0]}],"usage":{"prompt_tokens":2000}}),
+            ))
+            .mount(&s)
+            .await;
+        serve(&s, 200, chat_ok("local", "stop")).await;
+        let mut c = cfg(&s);
+        c.embedding_model = Some("embed-model:cloud".into());
+        let (ledger, b) = proxied_budget(10_000_000);
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy())
+            .unwrap()
+            .allow_remote_proxied_models(b)
+            .unwrap();
+        a.call(&text("hi")).await.unwrap();
+        assert_eq!(ledger.spent(), 0, "the local chat model is free");
+        a.call(&embed_req(&["household note"])).await.unwrap();
+        assert_eq!(
+            ledger.spent(),
+            PAID.cost(&Usage {
+                input_tokens: 2000,
+                ..Usage::default()
+            })
+        );
     }
 
     #[tokio::test]
@@ -4117,7 +4319,9 @@ mod tests {
         }
         // the rule AND the opt-in: sent, and recorded as a remote hop under that rule
         let s = answering(chat_ok("from the cloud", "stop")).await;
-        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud").allow_remote_proxied_models();
+        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud")
+            .allow_remote_proxied_models(proxied_budget(10_000_000).1)
+            .unwrap();
         assert_eq!(
             a.info().locality,
             Locality::Saas,
@@ -4131,7 +4335,9 @@ mod tests {
         assert_eq!(recs.len(), 1, "a remote hop is audited");
         // the opt-in alone, with the default policy, is still denied by the policy
         let s = answering(chat_ok("leaked", "stop")).await;
-        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud").allow_remote_proxied_models();
+        let a = local_for(&s, Locality::Device, "kimi-k2.6:cloud")
+            .allow_remote_proxied_models(proxied_budget(10_000_000).1)
+            .unwrap();
         assert!(run(a, Policy::default()).await.0.is_err());
         assert_eq!(s.received_requests().await.unwrap().len(), 0);
     }
@@ -4892,7 +5098,8 @@ mod tests {
         c.model = "gpt-oss:120b-cloud".into();
         let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy())
             .unwrap()
-            .allow_remote_proxied_models();
+            .allow_remote_proxied_models(proxied_budget(10_000_000).1)
+            .unwrap();
         assert!(matches!(
             a.probe_context().await.verdict,
             ProbeVerdict::NotProbed(_)

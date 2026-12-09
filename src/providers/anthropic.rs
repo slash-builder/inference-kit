@@ -103,7 +103,7 @@ impl AnthropicAdapter {
         tweak: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, ConfigError> {
         super::validate_pricing(&cfg.pricing, &[RequestKind::TextGeneration])?;
-        let base = super::remote_base(&cfg.base_url)?;
+        let base = crate::remote_url::remote_base(&cfg.base_url)?;
         creds
             .get(&cfg.credential_name)
             .map_err(|_| ConfigError::CredentialUnavailable)?;
@@ -149,7 +149,7 @@ impl AnthropicAdapter {
     }
 
     fn url(&self, path: &str) -> String {
-        super::endpoint(&self.base, path)
+        crate::remote_url::endpoint(&self.base, path)
     }
 
     /// `GET /v1/models` as model cards. A flag the response does not carry is `Unknown`, which the router treats as no. `today` is `YYYY-MM-DD`.
