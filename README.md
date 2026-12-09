@@ -237,7 +237,7 @@ desktop (PCIe 3.0 x8, a 4-core CPU), in December 2026, and what the adapter does
 
 | Finding | What to do |
 |---|---|
-| Two engines differed by **2.3x** in output speed on the same model, card and files (32 against 73 tokens/s), with the same scores on our accuracy suites; the same engine reached 50% or 82% of a faster PC's speed depending on the host's CPU and bus, not the card | Treat speed as a property of engine **and** machine. Measure on the machine; do not copy numbers or settings from another one |
+| Two engines differed by **2.3x** in output speed on the same model, card and files (32 against 73 tokens/s), with the same scores on our accuracy suites; the same engine reached 50% or 82% of a faster PC's speed with the same card, so the host's CPU and bus mattered as much as the card | Treat speed as a property of engine **and** machine. Measure on the machine; do not copy numbers or settings from another one |
 | A memory layout tuned on a different PC **loaded and answered short prompts, then ran out of graphics memory on the first long prompt** (the desktop held 0.6 GB of the card the other PC had free) | Size caches from free memory, not the card's size, and run `OpenAiCompatAdapter::probe_context()` once after the server starts |
 | A reasoning model **thought by default** on one engine unless the request said otherwise | Set `reasoning: Reasoning::Off` (the `llama_cpp` preset does); the adapter refuses a reply that reasons anyway |
 | Greedy decoding gave the same scores but different bytes (spacing, a code fence) between engines and between settings of one engine | Parse with `structured::json_payload` and compare values |

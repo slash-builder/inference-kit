@@ -53,7 +53,8 @@
 //! tuned on one machine can run out of memory on another). Pin the model by digest, declare the context, switch reasoning off, and probe.
 //!
 //! Not in this slice: streaming, tool calls, images, structured output, capacity probing beyond [`OpenAiCompatAdapter::probe_context`]
-//! (`/api/ps`). Tested against wiremock; one `#[ignore]` test runs against a real local Ollama.
+//! (`/api/ps`). Tested against wiremock; two `#[ignore]` tests run against real servers (a local Ollama, and any OpenAI-compatible
+//! server for the reasoning switch and the probe).
 
 use crate::budget::Usage;
 use crate::credentials::CredentialSource;
@@ -137,7 +138,8 @@ pub enum Reasoning {
     #[default]
     ServerDefault,
     /// Ask for no reasoning (`"chat_template_kwargs": {"enable_thinking": false}`, which the llama.cpp server and several other engines
-    /// pass to the model's chat template) and **check every reply**: reasoning in a `reasoning_content` or `reasoning` field, or a
+    /// pass to the model's chat template; `enable_thinking` is the variable Qwen- and GLM-style templates read, and a model family whose
+    /// template uses another switch will keep thinking, and be refused) and **check every reply**: reasoning in a `reasoning_content` or `reasoning` field, or a
     /// non-empty `<think>` block opening the content, is [`ProviderError::ReasoningNotOff`]. An empty `<think></think>` block, which
     /// some templates emit when thinking is off, is removed from the answer. A server whose template ignores the switch is caught by
     /// the check, not trusted. Meant for a local or home server; a third-party API may reject the extra field.
@@ -658,21 +660,25 @@ impl OpenAiCompatAdapter {
             prompt_tokens: None,
             attempts: 0,
             seconds: None,
-            verdict: ProbeVerdict::NotProbed("no declared context"),
+            verdict: ProbeVerdict::NotProbed(NotProbedReason::NoDeclaredContext),
         };
         let Some(ctx) = probe.context_tokens else {
             return probe;
         };
+        if ctx > PROBE_MAX_CONTEXT {
+            probe.verdict = ProbeVerdict::NotProbed(NotProbedReason::ContextTooLarge);
+            return probe;
+        }
         // Anything whose content would leave the home is never probed: a Saas or Unspecified provider, and a model a local server only
         // proxies to a remote service, whether or not the caller opted in to sending to it.
         if self.model_locality(&self.cfg.model).leaves_home() {
-            probe.verdict = ProbeVerdict::NotProbed("a provider outside the home is never probed");
+            probe.verdict = ProbeVerdict::NotProbed(NotProbedReason::LeavesHome);
             return probe;
         }
         probe.target_tokens = ((f64::from(ctx) * PROBE_FILL) as u64)
             .saturating_sub(u64::from(PROBE_REPLY_TOKENS) + 64);
         if probe.target_tokens < 64 {
-            probe.verdict = ProbeVerdict::NotProbed("the declared context is too small to probe");
+            probe.verdict = ProbeVerdict::NotProbed(NotProbedReason::ContextTooSmall);
             return probe;
         }
         let target = probe.target_tokens as f64;
@@ -743,12 +749,12 @@ impl OpenAiCompatAdapter {
             bytes_per_token = (bytes as f64 / read as f64)
                 .clamp(PROBE_MIN_BYTES_PER_TOKEN, PROBE_MAX_BYTES_PER_TOKEN);
         }
-        // Out of attempts while still short. A server that refused a prompt as too long has a smaller context than declared; one that
-        // never refused but never read enough is cutting.
+        // Out of attempts while still short. A server that refused a prompt as too long has a smaller context than declared. One that
+        // never refused was not shown to cut either (a cut returns above): the probe could not size a prompt to fill the context.
         probe.verdict = if overflowed {
             ProbeVerdict::Failed(ProviderError::ContextOverflow)
         } else {
-            ProbeVerdict::Cut
+            ProbeVerdict::Unmeasured
         };
         probe
     }
@@ -884,8 +890,13 @@ impl OpenAiCompatAdapter {
         }
         let (finish, text) = chat_answer(&resp)?;
         // Reasoning that was switched off but came back anyway is refused, after any spend is settled above.
+        // A refusal or a filter is a result that ends the chain; it is never turned into an error that would send the prompt on.
         let text = match self.cfg.reasoning {
-            Reasoning::Off => without_reasoning(&resp, text)?,
+            Reasoning::Off
+                if !matches!(finish, FinishReason::Refusal | FinishReason::ContentFilter) =>
+            {
+                without_reasoning(&resp, text)?
+            }
             _ => text,
         };
         let served = resp["model"]
@@ -999,6 +1010,8 @@ impl OpenAiCompatAdapter {
 
 /// The most prompts one [`OpenAiCompatAdapter::probe_context`] sends.
 pub const PROBE_ATTEMPTS: u32 = 4;
+/// The largest declared context the probe will fill (2,097,152 tokens; at most 8 bytes per token, a 16 MiB prompt).
+pub const PROBE_MAX_CONTEXT: u32 = 2_097_152;
 /// The share of the declared context the probe's prompt aims to fill.
 const PROBE_FILL: f64 = 0.9;
 /// The share of the probe's target that counts as "read it all" (the target is an estimate; the server's count is exact).
@@ -1048,10 +1061,27 @@ pub enum ProbeVerdict {
     /// (cache, batch size, context) and probe again. [`ProviderError::Timeout`] means a full read took longer than
     /// [`OpenAiCompatConfig::timeout`] (slow hardware): raise the timeout for the probe, or expect long prompts to time out too.
     Failed(ProviderError),
-    /// The server answered but did not report a prompt length, so the probe cannot tell whether it read all of it.
+    /// The server answered but the probe cannot tell whether it read a full prompt: it did not report a prompt length, or the probe
+    /// could not size a prompt to fill the context within [`PROBE_ATTEMPTS`] (the filler is unusually sparse for this tokenizer).
     Unmeasured,
-    /// Not probed, and why: no declared context, a third-party provider (the probe would send paid filler), or a context too small.
-    NotProbed(&'static str),
+    /// Not probed, and why. Nothing was sent.
+    NotProbed(NotProbedReason),
+}
+
+/// Why [`OpenAiCompatAdapter::probe_context`] sent nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotProbedReason {
+    /// [`OpenAiCompatConfig::context_tokens`] is not set: there is no claim to check.
+    NoDeclaredContext,
+    /// The content would leave the home: a Saas or Unspecified provider, or a model a local server only proxies to a remote service
+    /// (even after [`OpenAiCompatAdapter::allow_remote_proxied_models`]). The probe would send filler to a third party, unmetered.
+    LeavesHome,
+    /// The declared context is too small for a meaningful probe (under about 150 tokens).
+    ContextTooSmall,
+    /// The declared context is larger than [`PROBE_MAX_CONTEXT`], almost certainly a mistake; the probe would build a prompt of many
+    /// megabytes.
+    ContextTooLarge,
 }
 
 /// `text` with any reasoning removed, or [`ProviderError::ReasoningNotOff`] if the reply reasoned. Used when reasoning was switched off.
@@ -1068,8 +1098,9 @@ fn without_reasoning(resp: &Value, text: String) -> Result<String, ProviderError
         }
     }
     let Some(rest) = text.trim_start().strip_prefix("<think>") else {
-        // A template that opens the block itself (in the prompt) leaves only the closing tag in the reply: reasoning, then the answer.
-        if text.contains("</think>") {
+        // A template that opens the block itself (in the prompt) leaves only the closing tag in the reply: reasoning, a line holding
+        // just `</think>`, then the answer. An answer that merely mentions the tag (inline, or after an opening tag) is not that.
+        if closes_unopened_think_block(&text) {
             return Err(ProviderError::ReasoningNotOff);
         }
         return Ok(text);
@@ -1082,6 +1113,19 @@ fn without_reasoning(resp: &Value, text: String) -> Result<String, ProviderError
         // a block with reasoning in it, or one that never closed (the reply ran out while reasoning)
         _ => Err(ProviderError::ReasoningNotOff),
     }
+}
+
+/// Does `text` hold a line that is only `</think>`, with no `<think>` anywhere before it? (Reasoning whose opening tag was in the
+/// prompt.)
+fn closes_unopened_think_block(text: &str) -> bool {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == "</think>" {
+            return !text[..offset].contains("<think>");
+        }
+        offset += line.len();
+    }
+    false
 }
 
 /// About `bytes` bytes of plain English words (all ASCII), varied by `seed` so two probes never send the same text.
@@ -4681,7 +4725,10 @@ mod tests {
         let s = MockServer::start().await;
         serve(&s, 200, chat_ok("OK", "stop")).await;
         let no_ctx = adapter_with(&s, |_| {}).probe_context().await;
-        assert!(matches!(no_ctx.verdict, ProbeVerdict::NotProbed(_)));
+        assert_eq!(
+            no_ctx.verdict,
+            ProbeVerdict::NotProbed(NotProbedReason::NoDeclaredContext)
+        );
         let proxied = adapter_with(&s, |c| {
             c.context_tokens = Some(8192);
             c.model = "gpt-oss:120b-cloud".into();
@@ -4944,5 +4991,84 @@ mod tests {
             .max()
             .unwrap();
         assert!(largest <= 8 * 131_072 + 1_000, "{largest} bytes");
+    }
+
+    // ---------------------------------------------------------------------------------------------------- cross-review follow-ups
+
+    #[tokio::test]
+    async fn an_answer_that_merely_mentions_the_closing_tag_is_an_answer() {
+        for content in [
+            "Wrap it as <think>x</think> in the prompt.",
+            "The closing tag is </think>.",
+            "Use these tags:\n<think>\n</think>\nas a pair.",
+        ] {
+            let s = answering(chat_with_message(
+                json!({"role":"assistant","content":content}),
+            ))
+            .await;
+            let r = adapter_with(&s, reasoning_off)
+                .call(&text("q"))
+                .await
+                .unwrap();
+            assert_eq!(out(&r), content);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_filter_with_reasoning_attached_stays_a_result_and_ends_the_chain() {
+        let refusal = json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"no","reasoning_content":"thinking"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+        let s = answering(refusal).await;
+        let r = adapter_with(&s, reasoning_off)
+            .call(&text("q"))
+            .await
+            .unwrap();
+        assert_eq!(r.finish, FinishReason::Refusal);
+        let filtered = json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"thinking"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+        let s = answering(filtered).await;
+        let r = adapter_with(&s, reasoning_off)
+            .call(&text("q"))
+            .await
+            .unwrap();
+        assert_eq!(r.finish, FinishReason::ContentFilter);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_everything_but_could_not_be_filled_is_unmeasured_not_cut() {
+        // 10 bytes per token: every prompt is read in full, but the 8-bytes-per-token bound means the target is never reached
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 10.0,
+                real_context: 8192,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Unmeasured, "{p:?}");
+    }
+
+    #[tokio::test]
+    async fn an_absurd_declared_context_is_not_probed_and_nothing_is_built_or_sent() {
+        let s = MockServer::start().await;
+        serve(&s, 200, chat_reporting(7000)).await;
+        let p = adapter_with(&s, |c| c.context_tokens = Some(u32::MAX))
+            .probe_context()
+            .await;
+        assert_eq!(
+            p.verdict,
+            ProbeVerdict::NotProbed(NotProbedReason::ContextTooLarge)
+        );
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_closing_tag_alone_on_its_line_with_no_opening_before_it_is_unopened_reasoning() {
+        assert!(closes_unopened_think_block("I add them.\n</think>\n\n391"));
+        assert!(closes_unopened_think_block(
+            "I add them.\n  </think>  \n391"
+        ));
+        assert!(!closes_unopened_think_block("The closing tag is </think>."));
+        assert!(!closes_unopened_think_block("<think>\n</think>\nas a pair"));
+        assert!(!closes_unopened_think_block("no tags at all"));
     }
 }
