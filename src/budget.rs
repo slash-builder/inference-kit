@@ -45,7 +45,9 @@ impl Daily {
                 break;
             }
         }
-        self.spends.iter().map(|&(_, a)| a).sum()
+        self.spends
+            .iter()
+            .fold(0u64, |acc, &(_, a)| acc.saturating_add(a))
     }
 }
 
@@ -68,17 +70,39 @@ pub struct Pricing {
 }
 
 fn per_million(tokens: u64, micro_per_mtok: u64) -> u64 {
-    // ceil, so a settled cost is never below the true one
-    (u128::from(tokens) * u128::from(micro_per_mtok)).div_ceil(1_000_000) as u64
+    // ceil, so a settled cost is never below the true one; a cost past u64 is u64::MAX, never a truncation to a small number
+    u64::try_from((u128::from(tokens) * u128::from(micro_per_mtok)).div_ceil(1_000_000))
+        .unwrap_or(u64::MAX)
 }
 
 impl Pricing {
-    /// The cost of a finished call from its reported usage.
+    /// The cost of a finished call from its reported usage. **Saturates** at `u64::MAX`: a provider that reports an absurd token count
+    /// (the counts are the server's, not ours) is charged everything, never a sum that wrapped to a small number or a panic.
     pub fn cost(&self, u: &Usage) -> u64 {
         per_million(u.input_tokens, self.input_micro_per_mtok)
-            + per_million(u.output_tokens, self.output_micro_per_mtok)
-            + per_million(u.cache_read_tokens, self.cache_read_micro_per_mtok)
-            + per_million(u.cache_write_tokens, self.cache_write_micro_per_mtok)
+            .saturating_add(per_million(u.output_tokens, self.output_micro_per_mtok))
+            .saturating_add(per_million(
+                u.cache_read_tokens,
+                self.cache_read_micro_per_mtok,
+            ))
+            .saturating_add(per_million(
+                u.cache_write_tokens,
+                self.cache_write_micro_per_mtok,
+            ))
+    }
+
+    /// Can a ledger enforce a cap on a request of this kind at these prices? (An all-zero price cannot cap anything.) Text needs both an input and an output rate (the worst case
+    /// is the whole prompt plus the whole output allowance); an embedding is reserved at the input rate, so it needs that one. A kind the
+    /// ledger does not price (images, audio) is never capped here, so it answers `false`: fail closed.
+    pub fn can_cap(&self, kind: crate::modality::RequestKind) -> bool {
+        use crate::modality::RequestKind;
+        match kind {
+            RequestKind::TextGeneration => {
+                self.input_micro_per_mtok > 0 && self.output_micro_per_mtok > 0
+            }
+            RequestKind::Embedding => self.input_micro_per_mtok > 0,
+            _ => false,
+        }
     }
 
     /// The most a call could cost: every input token at the highest input rate (a cache write is the dearest) and the full output allowance.
@@ -88,11 +112,17 @@ impl Pricing {
             .max(self.cache_write_micro_per_mtok)
             .max(self.cache_read_micro_per_mtok);
         per_million(input_tokens, in_rate)
-            + per_million(max_output_tokens, self.output_micro_per_mtok)
+            .saturating_add(per_million(max_output_tokens, self.output_micro_per_mtok))
     }
 }
 
 /// Money set aside for one in-flight call.
+///
+/// **A reservation that is dropped is neither settled nor released: it stays reserved** (fail closed, and permanent for the life of the
+/// ledger). So a call future that is cancelled between `reserve` and `settle`/`release` (a timeout around the whole call, a dropped task)
+/// leaks its reservation. A guard that released it on drop would fail open (the vendor may have billed a request that was already sent), and
+/// one that charged it would turn dropping a reservation on purpose into spend; neither is a change to make quietly to a public type. Do not put an outer
+/// timeout around a provider call unless a leaked reservation is acceptable.
 #[derive(Debug)]
 #[must_use = "settle or release a reservation, or the money stays reserved"]
 pub struct Reservation(u64);
@@ -177,13 +207,21 @@ impl Ledger {
     pub fn settle(&self, r: Reservation, actual: u64) {
         if let Ok(mut s) = self.0.lock() {
             s.reserved = s.reserved.saturating_sub(r.0);
-            s.spent += actual;
+            s.spent = s.spent.saturating_add(actual);
             s.remaining = s.remaining.saturating_sub(actual);
             if let Some(d) = s.daily.as_mut() {
                 let now = d.clock.now();
                 d.spends.push_back((now, actual));
             }
         }
+    }
+
+    /// The call may have been billed but the cost is not known (the reply carried no usage, or the connection timed out or broke after the
+    /// request was sent): charge the **whole reservation**, the worst case it was sized for. Charging nothing here would let a provider that
+    /// omits usage, or a network that drops replies, spend without limit.
+    pub fn settle_reserved(&self, r: Reservation) {
+        let amount = r.0;
+        self.settle(r, amount);
     }
 
     /// The call failed without being billed: give the reservation back, charge nothing.
@@ -251,6 +289,30 @@ mod tests {
     }
 
     #[test]
+    fn a_price_can_cap_a_kind_only_when_the_rates_that_kind_is_reserved_at_are_declared() {
+        use crate::modality::RequestKind::{Embedding, ImageGeneration, TextGeneration};
+        let only_output = Pricing {
+            output_micro_per_mtok: 5,
+            ..Pricing::default()
+        };
+        let only_input = Pricing {
+            input_micro_per_mtok: 5,
+            ..Pricing::default()
+        };
+        assert!(P.can_cap(TextGeneration) && P.can_cap(Embedding));
+        // an embedding is reserved at the input rate: a zero input rate reserves nothing
+        assert!(!only_output.can_cap(Embedding));
+        assert!(!only_output.can_cap(TextGeneration));
+        assert!(!only_input.can_cap(TextGeneration), "no output rate");
+        assert!(only_input.can_cap(Embedding));
+        assert!(!Pricing::default().can_cap(TextGeneration));
+        assert!(
+            !P.can_cap(ImageGeneration),
+            "a kind the ledger does not price"
+        );
+    }
+
+    #[test]
     fn the_worst_case_prices_input_at_the_dearest_rate() {
         // 1M input tokens at the cache-write rate (3.75) plus 1M output tokens at 15
         assert_eq!(P.worst_case(1_000_000, 1_000_000), 3_750_000 + 15_000_000);
@@ -296,6 +358,44 @@ mod tests {
             l.reserve(1).is_err(),
             "nothing more can be reserved once spent"
         );
+    }
+
+    #[test]
+    fn a_cost_past_u64_saturates_and_never_wraps_or_panics() {
+        // u64::MAX tokens at $3 per million is far past u64 micro-dollars: the truncating cast made it a small number
+        assert_eq!(per_million(u64::MAX, 3_000_000), u64::MAX);
+        let huge = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            cache_read_tokens: u64::MAX,
+            cache_write_tokens: u64::MAX,
+        };
+        assert_eq!(P.cost(&huge), u64::MAX, "the sum of four saturated parts");
+        // each part fits, but their sum does not: the `+` overflowed (a panic in debug, a wrap in release)
+        let rate = u64::MAX / 2;
+        let p = Pricing {
+            input_micro_per_mtok: rate,
+            output_micro_per_mtok: rate,
+            ..Pricing::default()
+        };
+        let u = Usage {
+            input_tokens: 3_000_000,
+            output_tokens: 3_000_000,
+            ..Usage::default()
+        };
+        assert_eq!(p.cost(&u), u64::MAX);
+        assert_eq!(p.worst_case(3_000_000, 3_000_000), u64::MAX);
+    }
+
+    #[test]
+    fn settling_a_huge_cost_saturates_the_spend_and_the_daily_window() {
+        let clock = Manual::at(0);
+        let l = Ledger::with_daily_cap(1_000, 1_000, clock);
+        l.settle(l.reserve(10).unwrap(), 10);
+        l.settle(l.reserve(0).unwrap(), u64::MAX);
+        assert_eq!((l.spent(), l.remaining()), (u64::MAX, 0));
+        assert_eq!(l.spent_today(), u64::MAX, "the window sum saturates too");
+        assert_eq!(l.available(), 0);
     }
 
     /// A clock the test moves by hand.

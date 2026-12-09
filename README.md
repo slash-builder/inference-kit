@@ -200,7 +200,17 @@ ai-kit-cli route   --catalog catalog.yaml --batch mixed.jsonl --local-model llam
 **Multi-file models.** An image model is several files, so a catalog entry has a `files:` list and `metadata.custom.kind`; **every file is BLAKE3-verified** on load, and the VRAM check counts all of them (or uses `custom.vram_peak_mb`, the measured peak, for a model that streams its weights).
 
 **The default image model, and the licence guard.** `ModelRegistry::default_for(kind, allow_noncommercial)` picks the model for a kind when the caller names none: a `custom.default: "true"` entry wins, otherwise the first by id.
-A model whose `custom.license` starts `non-commercial` or `research` is **never** chosen unless the caller passes `--allow-noncommercial`, so the development-only `sd-turbo` cannot silently become what a product ships.
+A model that is not known to permit commercial use is **never** chosen unless the caller passes `--allow-noncommercial`, so the development-only `sd-turbo` cannot silently become what a product ships.
+
+The same rule applies to **every model named on the command line**: `infer --model`, `bench --model`, `embed --model`, `imagine --model`, `route --local-model`, `--image-model` and `--embed-model` all go through one check before anything is loaded, and refuse with exit code 2 unless the model is known to permit commercial use or `--allow-noncommercial` is given. **This is a change:** a named model with any non-empty `custom.license` used to load; one with no `license` (such as the entry `scripts/fetch-model.sh` writes for a dev model) now needs `--allow-noncommercial` or `commercial_use: "true"` in its catalog entry.
+
+"Known to permit" is decided from `custom.license` and the optional `custom.commercial_use`:
+
+- A licence that **says non-commercial** is non-commercial, and no `commercial_use` value overrides it (a contradiction fails closed). That covers negated commerce or profit within a few words (`non-commercial`, `not for commercial use`, `don't use commercially`, `cannot be used for commercial purposes`, `commercial use prohibited / unauthorized / limited / needs permission`, `free for non-profit use`, `commercial=false`), the Creative Commons `NC` family, the same in German, French, Spanish, Italian and Portuguese (`nicht kommerziell`, `Uso comercial prohibido`, `Usage commercial interdit`, `Vietato uso commerciale`) and in Chinese, Japanese and Korean (`非商用`, `禁止商用`, `비상업`), and a research, academic, evaluation, personal, educational, trial, demo or hobby scope. A scope word only describes the release, and leaves a recognised permissive licence alone, when `preview` or `fork` directly follows it (`Apache-2.0 (research preview)`, `MIT personal fork`); `MIT evaluation version`, `MIT research` and `Apache-2.0 for personal use` are non-commercial. Explicit commercial wording (`commercial use permitted`, `no commercial restrictions`, `free for commercial use`) is read as an affirmation, never as a restriction, and outweighs a scope word, but it cannot undo a negation anywhere else in the string.
+- A **recognised permissive** licence is commercial: MIT, MIT-0, Apache-2.0, BSD-2/3-Clause, 0BSD, ISC, CC0, Zlib, Unlicense, CC-BY (3.0, 4.0), in the usual spellings (`MIT License`, `Licensed under MIT`, `Apache License, Version 2.0`, `Apache-2.0-or-later`), and `OR`/`AND`/`/` combinations of them (`Apache-2.0 OR MIT`).
+- **Everything else is `Unknown` and refused by default**, including a missing licence. That is deliberate for the GPL/LGPL/AGPL and other copyleft licences, MPL-2.0, CC-BY-SA, the OpenRAIL family (`openrail++`, `CreativeML OpenRAIL-M`) and every custom or community licence: they allow commercial use only under conditions this crate cannot judge. A catalog author who has read the terms sets `commercial_use: "true"` on the entry; `commercial_use: "false"` marks a model non-commercial whatever its name says.
+
+In the library the default is unchanged: `ModelRegistry::check_licence(id, allow_noncommercial)` does the same check for a named id, and each Candle service (`CandleInferenceService`, `CandleImageService`, `CandleEmbeddingService`) has an opt-in `with_commercial_only()` that refuses such models at load. `commercial_only` is off unless you call it.
 
 ### Z-Image-Turbo (`architecture: z_image`)
 
@@ -218,6 +228,27 @@ Checked against diffusers on the same GGUF: one step differs by 2-8%, which is b
 - Reproducibility: the seed fixes the starting noise on every device. Z-Image uses no per-step noise, so a seed reproduces an image exactly. `sd-turbo` also seeds its sampler noise on CUDA only; on the CPU only `steps = 1` is exactly reproducible.
 - No audio or vision backend yet (the contract and the honest errors are in place). Output sanity checks (`OutputCheck::Sane`) catch blank or wrong-size images and malformed embeddings, not poor quality.
 - The cloud tier for non-text kinds is empty; adding one is a `RequestService` implementation.
+
+## Local engines behind the OpenAI-compatible adapter
+
+`providers::openai_compat` speaks to any engine with an OpenAI-style API (Ollama, the llama.cpp server, others), so the engine is a
+deployment choice, not a code dependency. What we measured running one 35B mixture-of-experts model on one 12 GB card that also drives a
+desktop (PCIe 3.0 x8, a 4-core CPU), in December 2026, and what the adapter does about it:
+
+| Finding | What to do |
+|---|---|
+| Two engines differed by **2.3x** in output speed on the same model, card and files (32 against 73 tokens/s), with the same scores on our accuracy suites; the same engine reached 50% or 82% of a faster PC's speed with the same card, so the host's CPU and bus mattered as much as the card | Treat speed as a property of engine **and** machine. Measure on the machine; do not copy numbers or settings from another one |
+| A memory layout tuned on a different PC **loaded and answered short prompts, then ran out of graphics memory on the first long prompt** (the desktop held 0.6 GB of the card the other PC had free) | Size caches from free memory, not the card's size, and run `OpenAiCompatAdapter::probe_context()` once after the server starts |
+| A reasoning model **thought by default** on one engine unless the request said otherwise | Set `reasoning: Reasoning::Off` (the `llama_cpp` preset does); the adapter refuses a reply that reasons anyway |
+| Greedy decoding gave the same scores but different bytes (spacing, a code fence) between engines and between settings of one engine | Parse with `structured::json_payload` and compare values |
+| The model's files were **replaced upstream under the same name** three days after release | Pin by content digest (the registry's per-file BLAKE3 `hash`) and record the upstream revision; a name is not an identity |
+
+```rust
+let cfg = OpenAiCompatConfig::llama_cpp("my-model", 32768);   // llama-server -m <pinned.gguf> -c 32768
+let adapter = OpenAiCompatAdapter::new(cfg, None, None)?;
+let probe = adapter.probe_context().await;                        // once, after the server starts
+assert_eq!(probe.verdict, ProbeVerdict::Fits);
+```
 
 ## Cloud Proxy Inference — Claude/Anthropic (experimental, not yet ruled on)
 

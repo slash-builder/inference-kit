@@ -17,6 +17,7 @@
 //!   has the request kind, exactly as for text.
 //! - **Egress accounting.** [`RouteStats::cloud_payload_bytes`] counts what was sent off the device, whatever its type.
 
+use crate::egress::is_remote_proxied_model;
 use crate::error::{AiKitError, Result};
 use crate::hybrid::{
     classify, estimate_tokens, Attempt, Decision, Plan, Privacy, RoutePolicy, RouteStats,
@@ -47,13 +48,22 @@ impl TierBackend {
 #[derive(Clone, Default)]
 struct TierSet {
     backends: Vec<TierBackend>,
+    /// The local tier: content sent here must stay in the home, so a backend whose model for a kind is one its server only proxies to a
+    /// remote service (an Ollama `:cloud` model, see [`is_remote_proxied_model`]) does **not** serve that kind here. It is never
+    /// called for it, and private content that only it could have served is unavailable, not sent. Put it in the cloud tier to use it.
+    local: bool,
 }
 
 impl TierSet {
+    /// Does `b` serve `cap` in this tier?
+    fn serves(&self, b: &TierBackend, cap: RequestKind) -> bool {
+        b.service.kinds().contains(&cap)
+            && b.model_ids
+                .get(&cap)
+                .is_some_and(|m| !(self.local && is_remote_proxied_model(m)))
+    }
     fn find(&self, cap: RequestKind) -> Option<&TierBackend> {
-        self.backends
-            .iter()
-            .find(|b| b.service.kinds().contains(&cap) && b.model_ids.contains_key(&cap))
+        self.backends.iter().find(|b| self.serves(b, cap))
     }
     fn has(&self, cap: RequestKind) -> bool {
         self.find(cap).is_some()
@@ -61,12 +71,7 @@ impl TierSet {
     fn kinds(&self) -> HashSet<RequestKind> {
         self.backends
             .iter()
-            .flat_map(|b| {
-                b.service
-                    .kinds()
-                    .into_iter()
-                    .filter(|c| b.model_ids.contains_key(c))
-            })
+            .flat_map(|b| b.service.kinds().into_iter().filter(|c| self.serves(b, *c)))
             .collect()
     }
 }
@@ -122,8 +127,14 @@ pub struct MultiHybridService {
 impl MultiHybridService {
     pub fn new(local: Vec<TierBackend>, cloud: Vec<TierBackend>, policy: RoutePolicy) -> Self {
         Self {
-            local: TierSet { backends: local },
-            cloud: TierSet { backends: cloud },
+            local: TierSet {
+                backends: local,
+                local: true,
+            },
+            cloud: TierSet {
+                backends: cloud,
+                local: false,
+            },
             router: Router::new(policy),
             stats: Mutex::new(RouteStats::default()),
             retype_text: false,
@@ -593,6 +604,72 @@ mod tests {
             assert_eq!(got, want);
         }
         assert_eq!(local.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_cloud_proxied_model_in_the_local_tier_never_serves_private_content() {
+        for model in [
+            "kimi-k2.6:cloud",
+            "kimi-k2.6:CLOUD",
+            " kimi-k2.6:cloud ",
+            "gpt-oss:120b-cloud",
+        ] {
+            let local = Mock::new(&[TextGeneration]);
+            let s = MultiHybridService::new(
+                vec![TierBackend::new(local.clone(), &[(TextGeneration, model)])],
+                vec![],
+                RoutePolicy::local_first(),
+            );
+            assert_eq!(s.kinds().0, Vec::<RequestKind>::new(), "{model:?}");
+            let e = s
+                .handle_routed(RoutedRequest::new(text_req("private notes")))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    AiKitError::UnsupportedKind { .. } | AiKitError::RequiresShareable { .. }
+                ),
+                "{model:?}: {e:?}"
+            );
+            assert_eq!(local.calls(), 0, "{model:?} was called as local");
+        }
+        // a genuinely local backend next to it still serves; the cloud-proxied one is skipped
+        let proxied = Mock::new(&[TextGeneration]);
+        let real = Mock::new(&[TextGeneration]);
+        let s = MultiHybridService::new(
+            vec![
+                TierBackend::new(proxied.clone(), &[(TextGeneration, "kimi-k2.6:cloud")]),
+                TierBackend::new(real.clone(), &[(TextGeneration, "llama3.2:3b")]),
+            ],
+            vec![],
+            RoutePolicy::local_first(),
+        );
+        let (_, trace) = s
+            .handle_routed(RoutedRequest::new(text_req("private notes")))
+            .await
+            .unwrap();
+        assert_eq!(trace.final_tier, Some(Tier::Local));
+        assert_eq!((proxied.calls(), real.calls()), (0, 1));
+        // placed in the cloud tier, the owner has said where it runs: it serves shareable content only
+        let cloud = Mock::new(&[TextGeneration]);
+        let s = MultiHybridService::new(
+            vec![],
+            vec![TierBackend::new(
+                cloud.clone(),
+                &[(TextGeneration, "kimi-k2.6:cloud")],
+            )],
+            RoutePolicy::local_first(),
+        );
+        assert!(s
+            .handle_routed(RoutedRequest::new(text_req("private notes")))
+            .await
+            .is_err());
+        assert_eq!(cloud.calls(), 0);
+        s.handle_routed(RoutedRequest::new(text_req("public question")).shareable())
+            .await
+            .unwrap();
+        assert_eq!(cloud.calls(), 1);
     }
 
     #[tokio::test]
