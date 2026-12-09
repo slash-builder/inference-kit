@@ -70,8 +70,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{check_remote_scheme, check_shape, host_of, parse_base};
-pub use super::{Budget, ConfigError};
+use super::{check_remote_scheme, check_shape, host_of, parse_base, read_capped};
+pub use super::{Budget, ConfigError, MAX_RESPONSE_BYTES};
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatConfig {
@@ -1217,10 +1217,6 @@ fn embedding_vectors(resp: &Value) -> Result<Vec<Vec<f32>>, ProviderError> {
         .collect()
 }
 
-/// The most of a chat or embedding reply that is read (1 MiB, the same as a model listing). A longer reply, announced or not, is
-/// [`ProviderError::InvalidResponse`]: it is never read into memory past this.
-pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
-
 /// The most of a model listing that is read. A large Ollama `/api/tags` entry is well under 1 KB, so this is room for about a thousand
 /// models; anything bigger is not a listing this adapter trusts.
 pub const MAX_LISTING_BYTES: usize = 1 << 20;
@@ -1228,25 +1224,6 @@ pub const MAX_LISTING_BYTES: usize = 1 << 20;
 pub const MAX_LISTED_MODELS: usize = 4096;
 /// The longest model id accepted from a listing.
 pub const MAX_MODEL_ID_BYTES: usize = 256;
-
-/// Read a reply body, but no more than `cap` bytes: `Ok(None)` if it is (or announces that it is) longer. The announced length is checked
-/// first; the running total is checked on every chunk, so a chunked or lying reply is cut off as soon as it passes the cap.
-async fn read_capped(
-    mut resp: reqwest::Response,
-    cap: usize,
-) -> Result<Option<Vec<u8>>, reqwest::Error> {
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Ok(None);
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > cap {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(Some(buf))
-}
 
 /// The ids in `body[list][*][field]`. Fails closed: a missing or non-array list, too many entries, or any entry whose id is not a non-empty
 /// string of at most [`MAX_MODEL_ID_BYTES`] without control characters makes the whole listing `ProviderError::Other`.

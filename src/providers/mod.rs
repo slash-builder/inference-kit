@@ -270,6 +270,39 @@ pub(crate) fn may_have_been_billed(e: &reqwest::Error) -> bool {
     !(e.is_connect() || e.is_builder())
 }
 
+/// The most of a chat or embedding reply (or a model listing) that is read: 1 MiB. A longer reply, announced or not, is
+/// [`crate::provider::ProviderError::InvalidResponse`]: it is never read into memory past this.
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-openai-compat",
+    feature = "provider-gemini"
+))]
+pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
+
+/// Read a reply body, but no more than `cap` bytes: `Ok(None)` if it is (or announces that it is) longer. The announced length is checked
+/// first; the running total is checked on every chunk, so a chunked or lying reply is cut off as soon as it passes the cap.
+#[cfg(any(
+    feature = "provider-anthropic",
+    feature = "provider-openai-compat",
+    feature = "provider-gemini"
+))]
+pub(crate) async fn read_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > cap {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Some(buf))
+}
+
 /// Helpers for the adapters' tests.
 #[cfg(all(
     test,
