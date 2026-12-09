@@ -229,6 +229,27 @@ Checked against diffusers on the same GGUF: one step differs by 2-8%, which is b
 - No audio or vision backend yet (the contract and the honest errors are in place). Output sanity checks (`OutputCheck::Sane`) catch blank or wrong-size images and malformed embeddings, not poor quality.
 - The cloud tier for non-text kinds is empty; adding one is a `RequestService` implementation.
 
+## Local engines behind the OpenAI-compatible adapter
+
+`providers::openai_compat` speaks to any engine with an OpenAI-style API (Ollama, the llama.cpp server, others), so the engine is a
+deployment choice, not a code dependency. What we measured running one 35B mixture-of-experts model on one 12 GB card that also drives a
+desktop (PCIe 3.0 x8, a 4-core CPU), in December 2026, and what the adapter does about it:
+
+| Finding | What to do |
+|---|---|
+| Two engines differed by **2.3x** in output speed on the same model, card and files (32 against 73 tokens/s), with the same scores on our accuracy suites; the same engine reached 50% or 82% of a faster PC's speed with the same card, so the host's CPU and bus mattered as much as the card | Treat speed as a property of engine **and** machine. Measure on the machine; do not copy numbers or settings from another one |
+| A memory layout tuned on a different PC **loaded and answered short prompts, then ran out of graphics memory on the first long prompt** (the desktop held 0.6 GB of the card the other PC had free) | Size caches from free memory, not the card's size, and run `OpenAiCompatAdapter::probe_context()` once after the server starts |
+| A reasoning model **thought by default** on one engine unless the request said otherwise | Set `reasoning: Reasoning::Off` (the `llama_cpp` preset does); the adapter refuses a reply that reasons anyway |
+| Greedy decoding gave the same scores but different bytes (spacing, a code fence) between engines and between settings of one engine | Parse with `structured::json_payload` and compare values |
+| The model's files were **replaced upstream under the same name** three days after release | Pin by content digest (the registry's per-file BLAKE3 `hash`) and record the upstream revision; a name is not an identity |
+
+```rust
+let cfg = OpenAiCompatConfig::llama_cpp("my-model", 32768);   // llama-server -m <pinned.gguf> -c 32768
+let adapter = OpenAiCompatAdapter::new(cfg, None, None)?;
+let probe = adapter.probe_context().await;                        // once, after the server starts
+assert_eq!(probe.verdict, ProbeVerdict::Fits);
+```
+
 ## Cloud Proxy Inference — Claude/Anthropic (experimental, not yet ruled on)
 
 **This is explicitly a `v0.2+` feature, off by default, and not yet blessed

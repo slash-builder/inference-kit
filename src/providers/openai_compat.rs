@@ -34,8 +34,27 @@
 //! announces its length; a longer one, or one that is not the JSON object the endpoint promises (missing `choices`/`message`/`data`,
 //! content that is not a string, a vector entry that is not a number) is [`ProviderError::InvalidResponse`], never an empty answer.
 //!
-//! Not in this slice: streaming, tool calls, images, structured output, capacity probing (`/api/ps`). Tested against wiremock; one
-//! `#[ignore]` test runs against a real local Ollama.
+//! **Reasoning, switched off and checked.** Engines disagree about whether a reasoning model thinks by default, and how to switch it
+//! off: one engine thinks unless the request says otherwise, another only when its chat template is told to. With
+//! [`OpenAiCompatConfig::reasoning`] set to [`Reasoning::Off`] the adapter asks for no reasoning in every request and **checks every
+//! reply**: a reply that carries reasoning anyway is [`ProviderError::ReasoningNotOff`], never an answer. Thinking that nobody asked
+//! for costs tens of times the time per request and changes the answers, so it is treated as a wrong setting, not a detail.
+//!
+//! **Probing the declared context.** A server that starts and answers short prompts has not shown that it can take a long one: memory for
+//! a full prompt is allocated when the prompt arrives, so a configuration copied from another machine (or one sharing its graphics card
+//! with a desktop) can fail only then, mid-request. [`OpenAiCompatAdapter::probe_context`] sends one prompt that fills most of
+//! [`OpenAiCompatConfig::context_tokens`] and reports whether the server read all of it, cut it, or failed. Run it once after the server
+//! starts (the warm-up), not per request; it sends filler text only and is refused for a third-party provider.
+//!
+//! **Engines.** The adapter speaks to any engine with this API, so the engine is a deployment choice, not a code dependency. What does
+//! not carry over between engines or machines: speed (the same model and card can differ by more than 2x between engines, and by as much
+//! again with the host's CPU and bus), byte-exact output (greedy decoding still differs in spacing and code fences between engines and
+//! between settings of one engine; parse with [`crate::structured::json_payload`], do not compare bytes), and tuning (a memory layout
+//! tuned on one machine can run out of memory on another). Pin the model by digest, declare the context, switch reasoning off, and probe.
+//!
+//! Not in this slice: streaming, tool calls, images, structured output, capacity probing beyond [`OpenAiCompatAdapter::probe_context`]
+//! (`/api/ps`). Tested against wiremock; two `#[ignore]` tests run against real servers (a local Ollama, and any OpenAI-compatible
+//! server for the reasoning switch and the probe).
 
 use crate::budget::Usage;
 use crate::credentials::CredentialSource;
@@ -104,6 +123,31 @@ pub struct OpenAiCompatConfig {
     pub context_tokens: Option<u32>,
     /// The limit on making the connection. A host that does not answer within it is a request that was never sent: released, not charged.
     pub connect_timeout: Duration,
+    /// Whether the model may reason before it answers. [`Reasoning::ServerDefault`] (the default) sends nothing and checks nothing, as
+    /// before. [`Reasoning::Off`] asks for no reasoning and refuses a reply that reasons anyway ([`ProviderError::ReasoningNotOff`]).
+    ///
+    /// **API note:** like `context_tokens`, adding this public field breaks code that builds `OpenAiCompatConfig` with a struct literal.
+    pub reasoning: Reasoning,
+}
+
+/// Whether a reasoning ("thinking") model may reason before it answers. See [`OpenAiCompatConfig::reasoning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Reasoning {
+    /// Send no reasoning setting and accept whatever the server does. Some engines think by default for some models.
+    #[default]
+    ServerDefault,
+    /// Ask for no reasoning (`"chat_template_kwargs": {"enable_thinking": false}`, which the llama.cpp server and several other engines
+    /// pass to the model's chat template; `enable_thinking` is the variable Qwen- and GLM-style templates read, and a model family whose
+    /// template uses another switch will keep thinking, and be refused) and **check every reply**: reasoning in a `reasoning_content` or `reasoning` field, or a
+    /// non-empty `<think>` block opening the content, is [`ProviderError::ReasoningNotOff`]. An empty `<think></think>` block, which
+    /// some templates emit when thinking is off, is removed from the answer. A server whose template ignores the switch is caught by
+    /// the check, not trusted. Meant for a local or home server; a third-party API may reject the extra field.
+    ///
+    /// **A server with its own switch may not honour this one.** Then every reply from a thinking model is refused (fail closed, and
+    /// counted against the provider's health), which is loud but correct. Ollama, for one, documents its own `think` setting; with
+    /// Ollama prefer a model that does not think, or keep [`Reasoning::ServerDefault`] and switch thinking off on the server.
+    Off,
 }
 
 impl OpenAiCompatConfig {
@@ -120,6 +164,24 @@ impl OpenAiCompatConfig {
             timeout: Duration::from_secs(300),
             context_tokens: None,
             connect_timeout: super::DEFAULT_CONNECT_TIMEOUT,
+            reasoning: Reasoning::ServerDefault,
+        }
+    }
+
+    /// Defaults for a local llama.cpp server (`llama-server`) started with `-c context_tokens` (its own default port, 8080).
+    ///
+    /// The context is required because it is what the server was started with and the adapter cannot ask for it; the llama.cpp server
+    /// answers an over-long prompt with HTTP 400, which the adapter maps to [`ProviderError::ContextOverflow`], so the truncation guards
+    /// of [`OpenAiCompatConfig::context_tokens`] are a second line here, not the only one. Reasoning is [`Reasoning::Off`]: switch it
+    /// back to [`Reasoning::ServerDefault`] only for a model you want to think. Run [`OpenAiCompatAdapter::probe_context`] once after the
+    /// server starts.
+    pub fn llama_cpp(model: &str, context_tokens: u32) -> Self {
+        Self {
+            provider_id: "llama.cpp".into(),
+            base_url: "http://127.0.0.1:8080".into(),
+            context_tokens: Some(context_tokens),
+            reasoning: Reasoning::Off,
+            ..Self::ollama(model)
         }
     }
 }
@@ -574,6 +636,129 @@ impl OpenAiCompatAdapter {
         self.discover_models("").await.is_ok()
     }
 
+    /// Add the request fields that [`OpenAiCompatConfig::reasoning`] calls for.
+    fn apply_reasoning(&self, body: &mut Value) {
+        if self.cfg.reasoning == Reasoning::Off {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
+    }
+
+    /// Send one prompt that fills about 90% of the declared context (less a short reply) and report whether the server read all of it.
+    /// Run it once after the server starts, as the warm-up: it shows whether the declared context survives a full prompt, which a
+    /// health check and short prompts do not (a server can load, answer short prompts, and then run out of memory on the first long
+    /// one, because memory for a long prompt is allocated when it arrives).
+    ///
+    /// The prompt is filler text with a unique first line, so a server's prefix cache cannot answer it from memory (and the llama.cpp
+    /// server is also asked not to cache it). The adapter has no tokenizer, so it sizes the filler from the server's reported prompt
+    /// length and resends if it was short or too long: at most [`PROBE_ATTEMPTS`] prompts, each a full read, so on slow hardware this
+    /// takes a minute or more. Nothing is charged: it is refused ([`ProbeVerdict::NotProbed`]) for a third-party provider and for a model
+    /// a local server only proxies to one, and without a declared context there is nothing to probe.
+    pub async fn probe_context(&self) -> ContextProbe {
+        let mut probe = ContextProbe {
+            context_tokens: self.cfg.context_tokens.filter(|c| *c > 0),
+            target_tokens: 0,
+            prompt_tokens: None,
+            attempts: 0,
+            seconds: None,
+            verdict: ProbeVerdict::NotProbed(NotProbedReason::NoDeclaredContext),
+        };
+        let Some(ctx) = probe.context_tokens else {
+            return probe;
+        };
+        if ctx > PROBE_MAX_CONTEXT {
+            probe.verdict = ProbeVerdict::NotProbed(NotProbedReason::ContextTooLarge);
+            return probe;
+        }
+        // Anything whose content would leave the home is never probed: a Saas or Unspecified provider, and a model a local server only
+        // proxies to a remote service, whether or not the caller opted in to sending to it.
+        if self.model_locality(&self.cfg.model).leaves_home() {
+            probe.verdict = ProbeVerdict::NotProbed(NotProbedReason::LeavesHome);
+            return probe;
+        }
+        probe.target_tokens = ((f64::from(ctx) * PROBE_FILL) as u64)
+            .saturating_sub(u64::from(PROBE_REPLY_TOKENS) + 64);
+        if probe.target_tokens < 64 {
+            probe.verdict = ProbeVerdict::NotProbed(NotProbedReason::ContextTooSmall);
+            return probe;
+        }
+        let target = probe.target_tokens as f64;
+        let mut bytes_per_token = PROBE_START_BYTES_PER_TOKEN;
+        // the last prompt that was answered short: its size in bytes and the count the server reported for it
+        let mut last_short: Option<(usize, u64)> = None;
+        let mut overflowed = false;
+        while probe.attempts < PROBE_ATTEMPTS {
+            probe.attempts += 1;
+            let bytes = (target * bytes_per_token) as usize;
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let prompt = format!(
+                "Context probe {nonce}.\n{}\n\nReply with the single word OK.",
+                probe_filler(bytes, nonce as u64 ^ u64::from(probe.attempts))
+            );
+            let mut body = json!({
+                "model": self.cfg.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": PROBE_REPLY_TOKENS,
+                "temperature": 0.0,
+                "stream": false,
+                "cache_prompt": false,
+            });
+            self.apply_reasoning(&mut body);
+            let started = std::time::Instant::now();
+            let reported = match self.post("/v1/chat/completions", &body).await {
+                Ok((_, resp, _)) => resp["usage"]["prompt_tokens"].as_u64(),
+                // Too long for the server: the filler is denser than estimated, or the server's real context is smaller. Shorten.
+                Err(f)
+                    if f.err == ProviderError::ContextOverflow
+                        && probe.attempts < PROBE_ATTEMPTS =>
+                {
+                    overflowed = true;
+                    bytes_per_token = (bytes_per_token * 0.6).max(PROBE_MIN_BYTES_PER_TOKEN);
+                    continue;
+                }
+                Err(f) => {
+                    probe.verdict = ProbeVerdict::Failed(f.err);
+                    return probe;
+                }
+            };
+            probe.seconds = Some(started.elapsed().as_secs_f64());
+            probe.prompt_tokens = reported;
+            let Some(read) = reported.filter(|r| *r > 0) else {
+                probe.verdict = ProbeVerdict::Unmeasured;
+                return probe;
+            };
+            if read as f64 >= PROBE_ENOUGH * target {
+                probe.verdict = ProbeVerdict::Fits;
+                return probe;
+            }
+            // Short. A clearly longer prompt than the last short one that did not raise the count means the server is cutting what it
+            // is sent. (A server that refuses long prompts instead is not cutting: it is reported as an overflow below.)
+            if let Some((prev_bytes, prev_read)) = last_short {
+                if !overflowed
+                    && bytes > prev_bytes + prev_bytes / 10
+                    && read <= prev_read + prev_read / 10
+                {
+                    probe.verdict = ProbeVerdict::Cut;
+                    return probe;
+                }
+            }
+            last_short = Some((bytes, read));
+            // Resize from the server's own count, within plausible bounds: a count of 1 or a server cutting to a fraction of the
+            // context must not turn the next prompt into megabytes.
+            bytes_per_token = (bytes as f64 / read as f64)
+                .clamp(PROBE_MIN_BYTES_PER_TOKEN, PROBE_MAX_BYTES_PER_TOKEN);
+        }
+        // Out of attempts while still short. A server that refused a prompt as too long has a smaller context than declared. One that
+        // never refused was not shown to cut either (a cut returns above): the probe could not size a prompt to fill the context.
+        probe.verdict = if overflowed {
+            ProbeVerdict::Failed(ProviderError::ContextOverflow)
+        } else {
+            ProbeVerdict::Unmeasured
+        };
+        probe
+    }
+
     /// POST and parse. On failure the error says whether the request may have reached the vendor (`maybe_billed`): a connection that was
     /// never made, or a refusal to even build the request, cannot have been.
     async fn post(&self, path: &str, body: &Value) -> Result<(u64, Value, u64), PostFailure> {
@@ -656,13 +841,14 @@ impl OpenAiCompatAdapter {
             ),
             None => None,
         };
-        let body = json!({
+        let mut body = json!({
             "model": self.cfg.model,
             "messages": [{"role": "user", "content": p.prompt}],
             "max_tokens": max_tokens,
             "temperature": p.temperature,
             "stream": false,
         });
+        self.apply_reasoning(&mut body);
         let (sent, resp, received) = match self.post("/v1/chat/completions", &body).await {
             Ok(r) => r,
             Err(f) => {
@@ -703,6 +889,16 @@ impl OpenAiCompatAdapter {
             }
         }
         let (finish, text) = chat_answer(&resp)?;
+        // Reasoning that was switched off but came back anyway is refused, after any spend is settled above.
+        // A refusal or a filter is a result that ends the chain; it is never turned into an error that would send the prompt on.
+        let text = match self.cfg.reasoning {
+            Reasoning::Off
+                if !matches!(finish, FinishReason::Refusal | FinishReason::ContentFilter) =>
+            {
+                without_reasoning(&resp, text)?
+            }
+            _ => text,
+        };
         let served = resp["model"]
             .as_str()
             .unwrap_or(&self.cfg.model)
@@ -810,6 +1006,148 @@ impl OpenAiCompatAdapter {
             bytes_received: received,
         })
     }
+}
+
+/// The most prompts one [`OpenAiCompatAdapter::probe_context`] sends.
+pub const PROBE_ATTEMPTS: u32 = 4;
+/// The largest declared context the probe will fill (2,097,152 tokens; at most 8 bytes per token, a 16 MiB prompt).
+pub const PROBE_MAX_CONTEXT: u32 = 2_097_152;
+/// The share of the declared context the probe's prompt aims to fill.
+const PROBE_FILL: f64 = 0.9;
+/// The share of the probe's target that counts as "read it all" (the target is an estimate; the server's count is exact).
+const PROBE_ENOUGH: f64 = 0.85;
+/// The probe's reply: one word is enough to show the server answered.
+const PROBE_REPLY_TOKENS: u32 = 8;
+/// The filler's starting estimate; corrected from the server's reported count after the first prompt.
+const PROBE_START_BYTES_PER_TOKEN: f64 = 5.0;
+/// The bounds on that correction. The upper one is the 8 bytes per token that `chat` also treats as the most an honest prompt can
+/// need, so a probe prompt is never larger than 8 x the declared context in bytes.
+const PROBE_MIN_BYTES_PER_TOKEN: f64 = 1.5;
+const PROBE_MAX_BYTES_PER_TOKEN: f64 = 8.0;
+
+/// What [`OpenAiCompatAdapter::probe_context`] found.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ContextProbe {
+    /// The declared context ([`OpenAiCompatConfig::context_tokens`]), if any.
+    pub context_tokens: Option<u32>,
+    /// The prompt length the probe aimed for: about 90% of the context, less the reply and the chat template. 0 if not probed.
+    pub target_tokens: u64,
+    /// The prompt length the server reported for the last prompt it answered.
+    pub prompt_tokens: Option<u64>,
+    /// Prompts sent.
+    pub attempts: u32,
+    /// Wall-clock seconds of the last answered prompt. `prompt_tokens / seconds` is a lower bound on the server's reading speed (it
+    /// includes the network and the short reply).
+    pub seconds: Option<f64>,
+    pub verdict: ProbeVerdict,
+}
+
+/// The outcome of [`OpenAiCompatAdapter::probe_context`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProbeVerdict {
+    /// The server read a prompt of at least 85% of the target (about 75% of the declared context) and answered. It shows the server
+    /// takes a long prompt without failing; it does not show that its context is exactly the declared one (one up to about a quarter
+    /// smaller can also pass).
+    Fits,
+    /// The server answered, but reported far fewer prompt tokens than it was sent, and a longer prompt did not raise the count: it cuts
+    /// long prompts (Ollama does, when it runs with a smaller context than the one declared). Fix the server's context; until then,
+    /// answers to long prompts from it are not answers to what was asked.
+    Cut,
+    /// The server failed on the long prompt. [`ProviderError::ContextOverflow`] on the last attempt means it refused a prompt the
+    /// declared context should hold (its real context is smaller). [`ProviderError::Network`] or [`ProviderError::Unavailable`] from a
+    /// server that was up usually means it crashed on the prompt, most often out of memory: reduce what it keeps on the graphics card
+    /// (cache, batch size, context) and probe again. [`ProviderError::Timeout`] means a full read took longer than
+    /// [`OpenAiCompatConfig::timeout`] (slow hardware): raise the timeout for the probe, or expect long prompts to time out too.
+    Failed(ProviderError),
+    /// The server answered but the probe cannot tell whether it read a full prompt: it did not report a prompt length, or the probe
+    /// could not size a prompt to fill the context within [`PROBE_ATTEMPTS`] (the filler is unusually sparse for this tokenizer).
+    Unmeasured,
+    /// Not probed, and why. Nothing was sent.
+    NotProbed(NotProbedReason),
+}
+
+/// Why [`OpenAiCompatAdapter::probe_context`] sent nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotProbedReason {
+    /// [`OpenAiCompatConfig::context_tokens`] is not set: there is no claim to check.
+    NoDeclaredContext,
+    /// The content would leave the home: a Saas or Unspecified provider, or a model a local server only proxies to a remote service
+    /// (even after [`OpenAiCompatAdapter::allow_remote_proxied_models`]). The probe would send filler to a third party, unmetered.
+    LeavesHome,
+    /// The declared context is too small for a meaningful probe (under about 150 tokens).
+    ContextTooSmall,
+    /// The declared context is larger than [`PROBE_MAX_CONTEXT`], almost certainly a mistake; the probe would build a prompt of many
+    /// megabytes.
+    ContextTooLarge,
+}
+
+/// `text` with any reasoning removed, or [`ProviderError::ReasoningNotOff`] if the reply reasoned. Used when reasoning was switched off.
+fn without_reasoning(resp: &Value, text: String) -> Result<String, ProviderError> {
+    let message = &resp["choices"][0]["message"];
+    for field in ["reasoning_content", "reasoning"] {
+        match message.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.trim().is_empty() => {}
+            Some(Value::Array(a)) if a.is_empty() => {}
+            Some(Value::Object(o)) if o.is_empty() => {}
+            Some(Value::Bool(false)) => {}
+            Some(_) => return Err(ProviderError::ReasoningNotOff),
+        }
+    }
+    let Some(rest) = text.trim_start().strip_prefix("<think>") else {
+        // A template that opens the block itself (in the prompt) leaves only the closing tag in the reply: reasoning, a line holding
+        // just `</think>`, then the answer. An answer that merely mentions the tag (inline, or after an opening tag) is not that.
+        if closes_unopened_think_block(&text) {
+            return Err(ProviderError::ReasoningNotOff);
+        }
+        return Ok(text);
+    };
+    match rest.find("</think>") {
+        // an empty block is what some templates emit when thinking is off: drop it, keep the answer
+        Some(end) if rest[..end].trim().is_empty() => {
+            Ok(rest[end + "</think>".len()..].trim_start().to_string())
+        }
+        // a block with reasoning in it, or one that never closed (the reply ran out while reasoning)
+        _ => Err(ProviderError::ReasoningNotOff),
+    }
+}
+
+/// Does `text` hold a line that is only `</think>`, with no `<think>` anywhere before it? (Reasoning whose opening tag was in the
+/// prompt.)
+fn closes_unopened_think_block(text: &str) -> bool {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == "</think>" {
+            return !text[..offset].contains("<think>");
+        }
+        offset += line.len();
+    }
+    false
+}
+
+/// About `bytes` bytes of plain English words (all ASCII), varied by `seed` so two probes never send the same text.
+fn probe_filler(bytes: usize, seed: u64) -> String {
+    const WORDS: [&str; 32] = [
+        "garden", "window", "river", "paper", "morning", "station", "letter", "harbor", "kitchen",
+        "forest", "silver", "market", "winter", "candle", "bridge", "pocket", "meadow", "ladder",
+        "orange", "basket", "thunder", "pillow", "marble", "lantern", "canyon", "feather",
+        "button", "valley", "copper", "ribbon", "shadow", "island",
+    ];
+    let mut out = String::with_capacity(bytes + 16);
+    let mut x = seed | 1;
+    while out.len() < bytes {
+        // xorshift64: cheap, deterministic, good enough to vary the words
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push_str(WORDS[(x % WORDS.len() as u64) as usize]);
+        out.push_str(if x.is_multiple_of(13) { ". " } else { " " });
+    }
+    out.truncate(bytes);
+    out
 }
 
 /// What a chat completion reply says: how it finished and its text. **Fails closed** ([`ProviderError::InvalidResponse`]) on anything
@@ -4110,5 +4448,627 @@ mod tests {
             a.call(&text("q")).await.unwrap_err(),
             ProviderError::Overloaded
         );
+    }
+
+    // ---------------------------------------------------------------------------------------------------- reasoning switched off
+
+    fn adapter_with(
+        s: &MockServer,
+        edit: impl FnOnce(&mut OpenAiCompatConfig),
+    ) -> OpenAiCompatAdapter {
+        let mut c = cfg(s);
+        edit(&mut c);
+        OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap()
+    }
+    fn reasoning_off(c: &mut OpenAiCompatConfig) {
+        c.reasoning = Reasoning::Off;
+    }
+    fn chat_with_message(message: Value) -> Value {
+        json!({"id":"c1","model":"test-model:served","choices":[{"index":0,"message":message,"finish_reason":"stop"}],
+               "usage":{"prompt_tokens":7,"completion_tokens":3}})
+    }
+
+    #[test]
+    fn the_llama_cpp_preset_declares_its_context_and_switches_reasoning_off() {
+        let c = OpenAiCompatConfig::llama_cpp("qwen", 32768);
+        assert_eq!(c.provider_id, "llama.cpp");
+        assert_eq!(c.base_url, "http://127.0.0.1:8080");
+        assert_eq!(c.context_tokens, Some(32768));
+        assert_eq!(c.reasoning, Reasoning::Off);
+        assert_eq!(c.locality, Locality::Device);
+        // the Ollama preset is unchanged: it sends no reasoning setting
+        assert_eq!(
+            OpenAiCompatConfig::ollama("m").reasoning,
+            Reasoning::ServerDefault
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_off_asks_the_chat_template_for_no_thinking() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat_ok("fine", "stop")))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let r = adapter_with(&s, reasoning_off)
+            .call(&text("q"))
+            .await
+            .unwrap();
+        assert_eq!(out(&r), "fine");
+    }
+
+    #[tokio::test]
+    async fn the_server_default_sends_no_reasoning_setting_and_checks_nothing() {
+        let s = answering(chat_with_message(
+            json!({"role":"assistant","content":"answer","reasoning_content":"I thought about it"}),
+        ))
+        .await;
+        let r = adapter_with(&s, |_| {}).call(&text("q")).await.unwrap();
+        assert_eq!(out(&r), "answer");
+        let sent: Value =
+            serde_json::from_slice(&s.received_requests().await.unwrap()[0].body).unwrap();
+        assert!(sent.get("chat_template_kwargs").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_reasons_anyway_is_refused_not_answered() {
+        for message in [
+            json!({"role":"assistant","content":"answer","reasoning_content":"Let me think."}),
+            json!({"role":"assistant","content":"answer","reasoning":"Let me think."}),
+            json!({"role":"assistant","content":"answer","reasoning":{"summary":"thought"}}),
+            json!({"role":"assistant","content":"<think>Let me think.</think>\nanswer"}),
+            json!({"role":"assistant","content":"  <think>\nstill thinking when the reply ran out"}),
+        ] {
+            let s = answering(chat_with_message(message.clone())).await;
+            assert_eq!(
+                adapter_with(&s, reasoning_off)
+                    .call(&text("q"))
+                    .await
+                    .unwrap_err(),
+                ProviderError::ReasoningNotOff,
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_reasoning_fields_and_an_empty_think_block_are_not_reasoning() {
+        for (message, want) in [
+            (
+                json!({"role":"assistant","content":"answer","reasoning_content":""}),
+                "answer",
+            ),
+            (
+                json!({"role":"assistant","content":"answer","reasoning_content":null,"reasoning":"  "}),
+                "answer",
+            ),
+            (
+                json!({"role":"assistant","content":"<think>\n\n</think>\n\nanswer"}),
+                "answer",
+            ),
+            (
+                json!({"role":"assistant","content":"the word <think> later in an answer is fine"}),
+                "the word <think> later in an answer is fine",
+            ),
+        ] {
+            let s = answering(chat_with_message(message.clone())).await;
+            let r = adapter_with(&s, reasoning_off)
+                .call(&text("q"))
+                .await
+                .unwrap();
+            assert_eq!(out(&r), want, "{message}");
+        }
+    }
+
+    #[test]
+    fn reasoning_not_off_is_its_own_class_counts_against_health_and_is_not_retried() {
+        let e = ProviderError::ReasoningNotOff;
+        assert_eq!(e.class(), "reasoning_not_off");
+        assert!(!e.retryable());
+        assert!(crate::planner::counts_against_health(&e));
+    }
+
+    // ---------------------------------------------------------------------------------------------------- probing the declared context
+
+    /// A fake server that reads the prompt and reports `bytes / bytes_per_token` prompt tokens, answering HTTP 400 (as the llama.cpp
+    /// server does) above `real_context`, or reporting at most `cut_to` (as Ollama does when it cuts).
+    struct Reads {
+        bytes_per_token: f64,
+        real_context: u64,
+        cut_to: Option<u64>,
+    }
+    impl wiremock::Respond for Reads {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let bytes = body["messages"][0]["content"].as_str().unwrap().len() as f64;
+            let mut tokens = (bytes / self.bytes_per_token) as u64;
+            if let Some(cut) = self.cut_to {
+                tokens = tokens.min(cut);
+            } else if tokens > self.real_context {
+                return ResponseTemplate::new(400).set_body_json(
+                    json!({"error":{"code":400,"message":"the request exceeds the available context size","type":"exceed_context_size_error"}}),
+                );
+            }
+            ResponseTemplate::new(200).set_body_json(chat_reporting(tokens))
+        }
+    }
+    async fn probing(reads: Reads, ctx: Option<u32>) -> (MockServer, ContextProbe) {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(reads)
+            .mount(&s)
+            .await;
+        let a = adapter_with(&s, |c| c.context_tokens = ctx);
+        let p = a.probe_context().await;
+        (s, p)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_a_full_prompt_fits() {
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 5.0,
+                real_context: 8192,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits);
+        assert_eq!(p.attempts, 1);
+        assert!(p.prompt_tokens.unwrap() as f64 >= 0.85 * p.target_tokens as f64);
+        assert!(p.prompt_tokens.unwrap() <= 8192);
+        assert!(p.seconds.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_sparser_tokenizer_is_corrected_from_the_reported_count() {
+        // 7 bytes per token: the first prompt reads short, the second is sized from the count and fills the context
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 7.0,
+                real_context: 8192,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits);
+        assert_eq!(p.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn a_denser_tokenizer_is_shortened_after_the_server_refuses_it() {
+        // 3 bytes per token: the first prompt is over the context (HTTP 400), the next ones are shortened until one fits
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 3.0,
+                real_context: 8192,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits, "{p:?}");
+        assert!(p.attempts >= 2 && p.attempts <= PROBE_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cuts_long_prompts_is_reported_as_cutting() {
+        // declared 8,192 but the server runs at 4,096 and cuts to half of that, the way Ollama does
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 5.0,
+                real_context: 4096,
+                cut_to: Some(2050),
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Cut);
+        assert_eq!(p.prompt_tokens, Some(2050));
+        assert_eq!(p.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_real_context_is_smaller_than_declared_fails_with_overflow() {
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 5.0,
+                real_context: 1024,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(
+            p.verdict,
+            ProbeVerdict::Failed(ProviderError::ContextOverflow),
+            "{p:?}"
+        );
+        assert_eq!(p.attempts, PROBE_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_fails_on_the_long_prompt_is_a_failure_not_a_fit() {
+        let s = MockServer::start().await;
+        serve(
+            &s,
+            500,
+            json!({"error":{"message":"CUDA error: out of memory"}}),
+        )
+        .await;
+        let p = adapter_with(&s, |c| c.context_tokens = Some(8192))
+            .probe_context()
+            .await;
+        assert_eq!(p.verdict, ProbeVerdict::Failed(ProviderError::Unavailable));
+        assert_eq!(p.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reports_no_prompt_length_is_unmeasured() {
+        let s = answering(json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]})).await;
+        let p = adapter_with(&s, |c| c.context_tokens = Some(8192))
+            .probe_context()
+            .await;
+        assert_eq!(p.verdict, ProbeVerdict::Unmeasured);
+    }
+
+    #[tokio::test]
+    async fn the_probe_sends_nothing_without_a_context_or_to_a_remote_proxied_model() {
+        let s = MockServer::start().await;
+        serve(&s, 200, chat_ok("OK", "stop")).await;
+        let no_ctx = adapter_with(&s, |_| {}).probe_context().await;
+        assert_eq!(
+            no_ctx.verdict,
+            ProbeVerdict::NotProbed(NotProbedReason::NoDeclaredContext)
+        );
+        let proxied = adapter_with(&s, |c| {
+            c.context_tokens = Some(8192);
+            c.model = "gpt-oss:120b-cloud".into();
+        })
+        .probe_context()
+        .await;
+        assert!(matches!(proxied.verdict, ProbeVerdict::NotProbed(_)));
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_probe_prompt_is_unique_uncached_and_carries_the_reasoning_setting() {
+        let (s, p) = probing(
+            Reads {
+                bytes_per_token: 7.0,
+                real_context: 8192,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.attempts, 2);
+        let reqs = s.received_requests().await.unwrap();
+        let bodies: Vec<Value> = reqs
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_ne!(
+            bodies[0]["messages"][0]["content"],
+            bodies[1]["messages"][0]["content"]
+        );
+        assert!(bodies.iter().all(|b| b["cache_prompt"] == json!(false)));
+        assert!(bodies
+            .iter()
+            .all(|b| b.get("chat_template_kwargs").is_none()));
+        let s2 = MockServer::start().await;
+        serve(&s2, 200, chat_reporting(7000)).await;
+        adapter_with(&s2, |c| {
+            c.context_tokens = Some(8192);
+            c.reasoning = Reasoning::Off;
+        })
+        .probe_context()
+        .await;
+        let b: Value =
+            serde_json::from_slice(&s2.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": false}));
+    }
+
+    #[test]
+    fn the_filler_is_ascii_of_the_requested_length_and_varies_with_the_seed() {
+        let a = probe_filler(10_000, 1);
+        assert_eq!(a.len(), 10_000);
+        assert!(a.is_ascii());
+        assert_ne!(a, probe_filler(10_000, 2));
+        assert_eq!(probe_filler(0, 3), "");
+    }
+
+    /// Against a real OpenAI-compatible server (for example the llama.cpp server or another engine), reached on a loopback address:
+    /// `AI_KIT_LIVE_URL` (default `http://127.0.0.1:8080`), `AI_KIT_LIVE_MODEL` (the model id it serves), `AI_KIT_LIVE_CTX` (the context
+    /// it was started with), `AI_KIT_LIVE_EXPECT` (`fits`, the default, or `failed` for a server set up to run out of memory on a full
+    /// prompt). Prints whether the model reasons when nothing is asked (informational), then requires that reasoning switched off comes
+    /// back without reasoning and that the probe's verdict is the expected one.
+    #[tokio::test]
+    #[ignore = "needs a running OpenAI-compatible server with a reasoning model"]
+    async fn a_real_server_honours_reasoning_off_and_the_probe_reports_what_happened() {
+        let url =
+            std::env::var("AI_KIT_LIVE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+        let model = std::env::var("AI_KIT_LIVE_MODEL").expect("AI_KIT_LIVE_MODEL");
+        let ctx: u32 = std::env::var("AI_KIT_LIVE_CTX")
+            .expect("AI_KIT_LIVE_CTX")
+            .parse()
+            .unwrap();
+        let expect_fit = std::env::var("AI_KIT_LIVE_EXPECT").map_or(true, |v| v != "failed");
+        let question = "What is 17 times 23? Answer with the number only.";
+
+        // informational: what the server does when no reasoning setting is sent
+        let raw: Value = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{url}/v1/chat/completions"))
+            .json(&json!({"model": model, "messages": [{"role":"user","content": question}], "max_tokens": 400, "temperature": 0.0}))
+            .send()
+            .await
+            .expect("server not answering")
+            .json()
+            .await
+            .unwrap();
+        let m = &raw["choices"][0]["message"];
+        println!(
+            "server default: reasoning_content {} chars, reasoning {} chars, content {:?}",
+            m["reasoning_content"].as_str().map_or(0, str::len),
+            m["reasoning"].as_str().map_or(0, str::len),
+            m["content"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect::<String>()
+        );
+
+        let mut c = OpenAiCompatConfig::llama_cpp(&model, ctx);
+        c.base_url = url;
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy()).unwrap();
+        let reply = a
+            .call(&text(question))
+            .await
+            .expect("reasoning off must answer without reasoning");
+        println!("reasoning off: {:?}", out(&reply));
+        assert!(out(&reply).contains("391"), "{:?}", out(&reply));
+
+        let probe = a.probe_context().await;
+        println!("probe: {probe:?}");
+        if expect_fit {
+            assert_eq!(probe.verdict, ProbeVerdict::Fits);
+        } else {
+            assert!(
+                matches!(probe.verdict, ProbeVerdict::Failed(_)),
+                "{probe:?}"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------- review follow-ups
+
+    #[tokio::test]
+    async fn reasoning_whose_opening_tag_was_in_the_prompt_is_still_reasoning() {
+        // a template that opens <think> itself leaves only the closing tag in the reply
+        let s = answering(chat_with_message(
+            json!({"role":"assistant","content":"First I add the numbers.\n</think>\n\n391"}),
+        ))
+        .await;
+        assert_eq!(
+            adapter_with(&s, reasoning_off)
+                .call(&text("q"))
+                .await
+                .unwrap_err(),
+            ProviderError::ReasoningNotOff
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_flag_of_false_is_not_reasoning() {
+        let s = answering(chat_with_message(
+            json!({"role":"assistant","content":"391","reasoning":false}),
+        ))
+        .await;
+        let r = adapter_with(&s, reasoning_off)
+            .call(&text("q"))
+            .await
+            .unwrap();
+        assert_eq!(out(&r), "391");
+    }
+
+    #[tokio::test]
+    async fn a_proxied_model_is_never_probed_even_after_the_caller_opted_in_to_sending_to_it() {
+        let s = MockServer::start().await;
+        serve(&s, 200, chat_reporting(7000)).await;
+        let mut c = cfg(&s);
+        c.context_tokens = Some(8192);
+        c.model = "gpt-oss:120b-cloud".into();
+        let a = OpenAiCompatAdapter::build(c, None, None, |b| b.no_proxy())
+            .unwrap()
+            .allow_remote_proxied_models();
+        assert!(matches!(
+            a.probe_context().await.verdict,
+            ProbeVerdict::NotProbed(_)
+        ));
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_provider_of_unspecified_locality_is_never_probed() {
+        let s = MockServer::start().await;
+        serve(&s, 200, chat_reporting(7000)).await;
+        let mut c = cfg(&s);
+        c.context_tokens = Some(8192);
+        c.locality = Locality::Unspecified;
+        c.credential_name = Some("key".into());
+        let budget = Budget {
+            ledger: Arc::new(Ledger::new(1_000_000)),
+            pricing: Pricing {
+                input_micro_per_mtok: 1_000_000,
+                output_micro_per_mtok: 2_000_000,
+                ..Pricing::default()
+            },
+        };
+        let a = OpenAiCompatAdapter::build(
+            c,
+            Some(Arc::new(InMemoryCredentials::with("key", "sk-test"))),
+            Some(budget),
+            |b| b.no_proxy(),
+        )
+        .unwrap();
+        assert!(matches!(
+            a.probe_context().await.verdict,
+            ProbeVerdict::NotProbed(_)
+        ));
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_rather_than_cuts_is_an_overflow_not_a_cut() {
+        // declared 8,192, really 6,000: it answers HTTP 400 above that and reads everything below it in full
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 5.0,
+                real_context: 6000,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(
+            p.verdict,
+            ProbeVerdict::Failed(ProviderError::ContextOverflow),
+            "{p:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_implausible_count_never_grows_the_next_prompt_past_8_bytes_per_context_token() {
+        // a server reporting a prompt of 1 token whatever it is sent
+        let (s, p) = probing(
+            Reads {
+                bytes_per_token: 5.0,
+                real_context: 8192,
+                cut_to: Some(1),
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Cut);
+        for r in s.received_requests().await.unwrap() {
+            let b: Value = serde_json::from_slice(&r.body).unwrap();
+            let len = b["messages"][0]["content"].as_str().unwrap().len();
+            assert!(len <= 8 * 8192 + 100, "a probe prompt of {len} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn cutting_to_a_small_fraction_of_a_large_context_sends_a_bounded_prompt() {
+        // declared 131,072, the server cuts to 2,050: the corrected size would be ~290 bytes per token without the bound
+        let (s, p) = probing(
+            Reads {
+                bytes_per_token: 5.0,
+                real_context: 4096,
+                cut_to: Some(2050),
+            },
+            Some(131_072),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Cut);
+        let largest = s
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body.len())
+            .max()
+            .unwrap();
+        assert!(largest <= 8 * 131_072 + 1_000, "{largest} bytes");
+    }
+
+    // ---------------------------------------------------------------------------------------------------- cross-review follow-ups
+
+    #[tokio::test]
+    async fn an_answer_that_merely_mentions_the_closing_tag_is_an_answer() {
+        for content in [
+            "Wrap it as <think>x</think> in the prompt.",
+            "The closing tag is </think>.",
+            "Use these tags:\n<think>\n</think>\nas a pair.",
+        ] {
+            let s = answering(chat_with_message(
+                json!({"role":"assistant","content":content}),
+            ))
+            .await;
+            let r = adapter_with(&s, reasoning_off)
+                .call(&text("q"))
+                .await
+                .unwrap();
+            assert_eq!(out(&r), content);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_filter_with_reasoning_attached_stays_a_result_and_ends_the_chain() {
+        let refusal = json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"no","reasoning_content":"thinking"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+        let s = answering(refusal).await;
+        let r = adapter_with(&s, reasoning_off)
+            .call(&text("q"))
+            .await
+            .unwrap();
+        assert_eq!(r.finish, FinishReason::Refusal);
+        let filtered = json!({"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"thinking"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+        let s = answering(filtered).await;
+        let r = adapter_with(&s, reasoning_off)
+            .call(&text("q"))
+            .await
+            .unwrap();
+        assert_eq!(r.finish, FinishReason::ContentFilter);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_everything_but_could_not_be_filled_is_unmeasured_not_cut() {
+        // 10 bytes per token: every prompt is read in full, but the 8-bytes-per-token bound means the target is never reached
+        let (_s, p) = probing(
+            Reads {
+                bytes_per_token: 10.0,
+                real_context: 8192,
+                cut_to: None,
+            },
+            Some(8192),
+        )
+        .await;
+        assert_eq!(p.verdict, ProbeVerdict::Unmeasured, "{p:?}");
+    }
+
+    #[tokio::test]
+    async fn an_absurd_declared_context_is_not_probed_and_nothing_is_built_or_sent() {
+        let s = MockServer::start().await;
+        serve(&s, 200, chat_reporting(7000)).await;
+        let p = adapter_with(&s, |c| c.context_tokens = Some(u32::MAX))
+            .probe_context()
+            .await;
+        assert_eq!(
+            p.verdict,
+            ProbeVerdict::NotProbed(NotProbedReason::ContextTooLarge)
+        );
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_closing_tag_alone_on_its_line_with_no_opening_before_it_is_unopened_reasoning() {
+        assert!(closes_unopened_think_block("I add them.\n</think>\n\n391"));
+        assert!(closes_unopened_think_block(
+            "I add them.\n  </think>  \n391"
+        ));
+        assert!(!closes_unopened_think_block("The closing tag is </think>."));
+        assert!(!closes_unopened_think_block("<think>\n</think>\nas a pair"));
+        assert!(!closes_unopened_think_block("no tags at all"));
     }
 }

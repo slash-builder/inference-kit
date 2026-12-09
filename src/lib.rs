@@ -91,6 +91,7 @@ pub mod router;
 ))]
 mod sensitive_header;
 pub mod service;
+pub mod structured;
 pub mod types;
 mod yaml;
 
