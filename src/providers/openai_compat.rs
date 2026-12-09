@@ -42,9 +42,10 @@
 //!
 //! **Probing the declared context.** A server that starts and answers short prompts has not shown that it can take a long one: memory for
 //! a full prompt is allocated when the prompt arrives, so a configuration copied from another machine (or one sharing its graphics card
-//! with a desktop) can fail only then, mid-request. [`OpenAiCompatAdapter::probe_context`] sends one prompt that fills most of
-//! [`OpenAiCompatConfig::context_tokens`] and reports whether the server read all of it, cut it, or failed. Run it once after the server
-//! starts (the warm-up), not per request; it sends filler text only and is refused for a third-party provider.
+//! with a desktop) can fail only then, mid-request. [`OpenAiCompatAdapter::probe_context`] sends two small prompts to measure bytes per
+//! token, then one prompt that fills most of [`OpenAiCompatConfig::context_tokens`], and reports whether the server read all of it, cut
+//! it, or failed. Run it once after the server starts (the warm-up), not per request; it sends filler text only and is refused for a
+//! third-party provider.
 //!
 //! **Engines.** The adapter speaks to any engine with this API, so the engine is a deployment choice, not a code dependency. What does
 //! not carry over between engines or machines: speed (the same model and card can differ by more than 2x between engines, and by as much
@@ -648,11 +649,22 @@ impl OpenAiCompatAdapter {
     /// health check and short prompts do not (a server can load, answer short prompts, and then run out of memory on the first long
     /// one, because memory for a long prompt is allocated when it arrives).
     ///
-    /// The prompt is filler text with a unique first line, so a server's prefix cache cannot answer it from memory (and the llama.cpp
-    /// server is also asked not to cache it). The adapter has no tokenizer, so it sizes the filler from the server's reported prompt
-    /// length and resends if it was short or too long: at most [`PROBE_ATTEMPTS`] prompts, each a full read, so on slow hardware this
-    /// takes a minute or more. Nothing is charged: it is refused ([`ProbeVerdict::NotProbed`]) for a third-party provider and for a model
-    /// a local server only proxies to one, and without a declared context there is nothing to probe.
+    /// The adapter has no tokenizer, so the probe **calibrates first**: it sends two small filler prompts (about 1 KB and 4 KB) and takes
+    /// the bytes per token from the *difference* in the prompt lengths the server reports, which cancels the chat template's fixed
+    /// overhead (clamped to 1.5 to 8 bytes per token, so no prompt is ever larger than 8 bytes per declared token). It then sends **one**
+    /// full-size prompt sized from that, and that prompt gives the verdict: a read of at least 85% of the target is
+    /// [`ProbeVerdict::Fits`]; a refusal as too long is [`ProviderError::ContextOverflow`] (after one retry, shorter, in case the
+    /// tokenizer is denser on the long text than on the small samples); a short read is [`ProbeVerdict::Cut`]; any other error is
+    /// [`ProbeVerdict::Failed`]. So a typical server reads two small prompts and one full one (at most [`PROBE_ATTEMPTS`] prompts are
+    /// sent, and at most two of them full-size), where sizing from a guess needed a second full read. If calibration cannot be done (the
+    /// server reports no counts, the two counts do not differ, or the declared context is too small to hold the larger sample) the
+    /// probe falls back to a starting estimate of 5 bytes per token, and then a short read can also mean the estimate was off.
+    ///
+    /// Every prompt is filler text with a unique first line, so a server's prefix cache cannot answer it from memory (and the llama.cpp
+    /// server is also asked not to cache it). On slow hardware the one full read still takes a minute or more. Nothing is charged: it is
+    /// refused ([`ProbeVerdict::NotProbed`]) for a third-party provider and for a model a local server only proxies to one, and without
+    /// a declared context there is nothing to probe. This calibrated design is tested against fake servers only; it has not been run
+    /// against a real one.
     pub async fn probe_context(&self) -> ContextProbe {
         let mut probe = ContextProbe {
             context_tokens: self.cfg.context_tokens.filter(|c| *c > 0),
@@ -682,81 +694,122 @@ impl OpenAiCompatAdapter {
             return probe;
         }
         let target = probe.target_tokens as f64;
-        let mut bytes_per_token = PROBE_START_BYTES_PER_TOKEN;
-        // the last prompt that was answered short: its size in bytes and the count the server reported for it
-        let mut last_short: Option<(usize, u64)> = None;
-        let mut overflowed = false;
-        while probe.attempts < PROBE_ATTEMPTS {
-            probe.attempts += 1;
-            let bytes = (target * bytes_per_token) as usize;
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let prompt = format!(
-                "Context probe {nonce}.\n{}\n\nReply with the single word OK.",
-                probe_filler(bytes, nonce as u64 ^ u64::from(probe.attempts))
-            );
-            let mut body = json!({
-                "model": self.cfg.model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": PROBE_REPLY_TOKENS,
-                "temperature": 0.0,
-                "stream": false,
-                "cache_prompt": false,
-            });
-            self.apply_reasoning(&mut body);
-            let started = std::time::Instant::now();
-            let reported = match self.post("/v1/chat/completions", &body).await {
-                Ok((_, resp, _)) => resp["usage"]["prompt_tokens"].as_u64(),
-                // Too long for the server: the filler is denser than estimated, or the server's real context is smaller. Shorten.
-                Err(f)
-                    if f.err == ProviderError::ContextOverflow
-                        && probe.attempts < PROBE_ATTEMPTS =>
-                {
-                    overflowed = true;
-                    bytes_per_token = (bytes_per_token * 0.6).max(PROBE_MIN_BYTES_PER_TOKEN);
-                    continue;
-                }
-                Err(f) => {
-                    probe.verdict = ProbeVerdict::Failed(f.err);
-                    return probe;
-                }
-            };
-            probe.seconds = Some(started.elapsed().as_secs_f64());
-            probe.prompt_tokens = reported;
-            let Some(read) = reported.filter(|r| *r > 0) else {
-                probe.verdict = ProbeVerdict::Unmeasured;
-                return probe;
-            };
-            if read as f64 >= PROBE_ENOUGH * target {
-                probe.verdict = ProbeVerdict::Fits;
-                return probe;
-            }
-            // Short. A clearly longer prompt than the last short one that did not raise the count means the server is cutting what it
-            // is sent. (A server that refuses long prompts instead is not cutting: it is reported as an overflow below.)
-            if let Some((prev_bytes, prev_read)) = last_short {
-                if !overflowed
-                    && bytes > prev_bytes + prev_bytes / 10
-                    && read <= prev_read + prev_read / 10
-                {
-                    probe.verdict = ProbeVerdict::Cut;
-                    return probe;
+
+        // Calibrate: two small prompts, bytes per token from the difference of their reported lengths. The larger sample must fit the
+        // declared context even at the densest tokenizer the clamp allows (about 2,700 tokens), or calibration is skipped.
+        let mut raw_bytes_per_token = PROBE_START_BYTES_PER_TOKEN;
+        let densest_sample_tokens =
+            (PROBE_CALIBRATION_LARGE as f64 / PROBE_MIN_BYTES_PER_TOKEN) as u64;
+        if densest_sample_tokens + u64::from(PROBE_REPLY_TOKENS) + 64 <= u64::from(ctx) {
+            let mut points: Vec<(usize, u64)> = Vec::with_capacity(2);
+            for filler_bytes in [PROBE_CALIBRATION_SMALL, PROBE_CALIBRATION_LARGE] {
+                probe.attempts += 1;
+                match self.probe_prompt(filler_bytes, probe.attempts).await {
+                    // a count of 0 or none cannot calibrate; stop sending samples
+                    Ok(r) => match r.prompt_tokens.filter(|t| *t > 0) {
+                        Some(t) => points.push((r.content_len, t)),
+                        None => break,
+                    },
+                    // A prompt far inside the declared context was refused or failed: the server is down, or its real context is tiny.
+                    // A full-size prompt would only say the same, after a long read.
+                    Err(e) => {
+                        probe.verdict = ProbeVerdict::Failed(e);
+                        return probe;
+                    }
                 }
             }
-            last_short = Some((bytes, read));
-            // Resize from the server's own count, within plausible bounds: a count of 1 or a server cutting to a fraction of the
-            // context must not turn the next prompt into megabytes.
-            bytes_per_token = (bytes as f64 / read as f64)
-                .clamp(PROBE_MIN_BYTES_PER_TOKEN, PROBE_MAX_BYTES_PER_TOKEN);
+            if let [(len_a, tok_a), (len_b, tok_b)] = points[..] {
+                if tok_b > tok_a && len_b > len_a {
+                    raw_bytes_per_token = (len_b - len_a) as f64 / (tok_b - tok_a) as f64;
+                }
+            }
         }
-        // Out of attempts while still short. A server that refused a prompt as too long has a smaller context than declared. One that
-        // never refused was not shown to cut either (a cut returns above): the probe could not size a prompt to fill the context.
-        probe.verdict = if overflowed {
-            ProbeVerdict::Failed(ProviderError::ContextOverflow)
-        } else {
-            ProbeVerdict::Unmeasured
-        };
-        probe
+        // the filler's true density may be outside the bounds; the prompt is sized within them
+        let bytes_per_token =
+            raw_bytes_per_token.clamp(PROBE_MIN_BYTES_PER_TOKEN, PROBE_MAX_BYTES_PER_TOKEN);
+
+        // The full-size prompt. One refusal as too long may be retried once, shorter (the long text can be denser than the samples).
+        let mut filler_bytes = (target * bytes_per_token) as usize;
+        let mut overflowed = false;
+        loop {
+            probe.attempts += 1;
+            match self.probe_prompt(filler_bytes, probe.attempts).await {
+                Ok(r) => {
+                    probe.seconds = Some(r.seconds);
+                    probe.prompt_tokens = r.prompt_tokens;
+                    let Some(read) = r.prompt_tokens.filter(|t| *t > 0) else {
+                        probe.verdict = ProbeVerdict::Unmeasured;
+                        return probe;
+                    };
+                    probe.verdict = if read as f64 >= PROBE_ENOUGH * target {
+                        ProbeVerdict::Fits
+                    } else if overflowed {
+                        // refused a longer prompt, read this shorter one short of the target: the real context is smaller than declared
+                        ProbeVerdict::Failed(ProviderError::ContextOverflow)
+                    } else if raw_bytes_per_token > PROBE_MAX_BYTES_PER_TOKEN
+                        && read as f64
+                            >= PROBE_ENOUGH * (r.content_len as f64 / raw_bytes_per_token)
+                    {
+                        // read in full, but the filler is so sparse for this tokenizer that the 8-bytes-per-token bound could not
+                        // reach the target: the probe cannot say, and nothing was cut
+                        ProbeVerdict::Unmeasured
+                    } else {
+                        ProbeVerdict::Cut
+                    };
+                    return probe;
+                }
+                Err(ProviderError::ContextOverflow) if !overflowed => {
+                    overflowed = true;
+                    let shorter = ((filler_bytes as f64 * PROBE_RETRY_SHRINK) as usize)
+                        .max((target * PROBE_MIN_BYTES_PER_TOKEN) as usize);
+                    if shorter >= filler_bytes {
+                        probe.verdict = ProbeVerdict::Failed(ProviderError::ContextOverflow);
+                        return probe;
+                    }
+                    filler_bytes = shorter;
+                }
+                Err(e) => {
+                    probe.verdict = ProbeVerdict::Failed(e);
+                    return probe;
+                }
+            }
+        }
+    }
+
+    /// Send one probe prompt of about `filler_bytes` bytes of filler under a unique first line, and report how long the prompt was
+    /// (in bytes), the prompt length the server reported, and how long the request took. `seq` varies the filler between prompts.
+    async fn probe_prompt(
+        &self,
+        filler_bytes: usize,
+        seq: u32,
+    ) -> Result<ProbeReply, ProviderError> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let prompt = format!(
+            "Context probe {nonce}.\n{}\n\nReply with the single word OK.",
+            probe_filler(filler_bytes, nonce as u64 ^ u64::from(seq))
+        );
+        let content_len = prompt.len();
+        let mut body = json!({
+            "model": self.cfg.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": PROBE_REPLY_TOKENS,
+            "temperature": 0.0,
+            "stream": false,
+            "cache_prompt": false,
+        });
+        self.apply_reasoning(&mut body);
+        let started = std::time::Instant::now();
+        let (_, resp, _) = self
+            .post("/v1/chat/completions", &body)
+            .await
+            .map_err(|f| f.err)?;
+        Ok(ProbeReply {
+            content_len,
+            prompt_tokens: resp["usage"]["prompt_tokens"].as_u64(),
+            seconds: started.elapsed().as_secs_f64(),
+        })
     }
 
     /// POST and parse. On failure the error says whether the request may have reached the vendor (`maybe_billed`): a connection that was
@@ -1008,7 +1061,8 @@ impl OpenAiCompatAdapter {
     }
 }
 
-/// The most prompts one [`OpenAiCompatAdapter::probe_context`] sends.
+/// The most prompts one [`OpenAiCompatAdapter::probe_context`] sends: two small calibration prompts, the full-size prompt, and one
+/// shorter retry of it if the server refused it as too long. A typical server is sent three, of which one is full-size.
 pub const PROBE_ATTEMPTS: u32 = 4;
 /// The largest declared context the probe will fill (2,097,152 tokens; at most 8 bytes per token, a 16 MiB prompt).
 pub const PROBE_MAX_CONTEXT: u32 = 2_097_152;
@@ -1018,12 +1072,26 @@ const PROBE_FILL: f64 = 0.9;
 const PROBE_ENOUGH: f64 = 0.85;
 /// The probe's reply: one word is enough to show the server answered.
 const PROBE_REPLY_TOKENS: u32 = 8;
-/// The filler's starting estimate; corrected from the server's reported count after the first prompt.
+/// The filler's starting estimate: used only when calibration could not be done (no counts, equal counts, a context too small).
 const PROBE_START_BYTES_PER_TOKEN: f64 = 5.0;
-/// The bounds on that correction. The upper one is the 8 bytes per token that `chat` also treats as the most an honest prompt can
+/// The two calibration prompts: about this many bytes of filler each.
+const PROBE_CALIBRATION_SMALL: usize = 1024;
+const PROBE_CALIBRATION_LARGE: usize = 4096;
+/// A full-size prompt the server refused as too long is retried once at this share of its length.
+const PROBE_RETRY_SHRINK: f64 = 0.8;
+/// The bounds on the calibrated figure. The upper one is the 8 bytes per token that `chat` also treats as the most an honest prompt can
 /// need, so a probe prompt is never larger than 8 x the declared context in bytes.
 const PROBE_MIN_BYTES_PER_TOKEN: f64 = 1.5;
 const PROBE_MAX_BYTES_PER_TOKEN: f64 = 8.0;
+
+/// What one probe prompt came back with.
+struct ProbeReply {
+    /// The prompt's length in bytes.
+    content_len: usize,
+    /// The prompt length the server reported.
+    prompt_tokens: Option<u64>,
+    seconds: f64,
+}
 
 /// What [`OpenAiCompatAdapter::probe_context`] found.
 #[derive(Debug, Clone, PartialEq)]
@@ -1033,11 +1101,12 @@ pub struct ContextProbe {
     pub context_tokens: Option<u32>,
     /// The prompt length the probe aimed for: about 90% of the context, less the reply and the chat template. 0 if not probed.
     pub target_tokens: u64,
-    /// The prompt length the server reported for the last prompt it answered.
+    /// The prompt length the server reported for the full-size prompt it answered (not the small calibration prompts). `None` if it
+    /// answered none.
     pub prompt_tokens: Option<u64>,
-    /// Prompts sent.
+    /// Prompts actually sent, calibration included: at most [`PROBE_ATTEMPTS`].
     pub attempts: u32,
-    /// Wall-clock seconds of the last answered prompt. `prompt_tokens / seconds` is a lower bound on the server's reading speed (it
+    /// Wall-clock seconds of the full-size prompt it answered. `prompt_tokens / seconds` is a lower bound on the server's reading speed (it
     /// includes the network and the short reply).
     pub seconds: Option<f64>,
     pub verdict: ProbeVerdict,
@@ -1051,18 +1120,19 @@ pub enum ProbeVerdict {
     /// takes a long prompt without failing; it does not show that its context is exactly the declared one (one up to about a quarter
     /// smaller can also pass).
     Fits,
-    /// The server answered, but reported far fewer prompt tokens than it was sent, and a longer prompt did not raise the count: it cuts
-    /// long prompts (Ollama does, when it runs with a smaller context than the one declared). Fix the server's context; until then,
-    /// answers to long prompts from it are not answers to what was asked.
+    /// The server answered the full-size prompt, but reported far fewer prompt tokens than the calibration said it was sent: it cuts
+    /// long prompts (Ollama does, when it runs with a smaller context than the one declared, and it can read prompts in full below that
+    /// context). Fix the server's context; until then, answers to long prompts from it are not answers to what was asked. When
+    /// calibration could not be done and the probe used its starting estimate, a prompt of unusually sparse filler can also read short.
     Cut,
-    /// The server failed on the long prompt. [`ProviderError::ContextOverflow`] on the last attempt means it refused a prompt the
-    /// declared context should hold (its real context is smaller). [`ProviderError::Network`] or [`ProviderError::Unavailable`] from a
+    /// The server failed on a probe prompt. [`ProviderError::ContextOverflow`] means it refused a prompt the declared context should
+    /// hold, also after one shorter retry, or read the shorter retry short (its real context is smaller). [`ProviderError::Network`] or [`ProviderError::Unavailable`] from a
     /// server that was up usually means it crashed on the prompt, most often out of memory: reduce what it keeps on the graphics card
     /// (cache, batch size, context) and probe again. [`ProviderError::Timeout`] means a full read took longer than
     /// [`OpenAiCompatConfig::timeout`] (slow hardware): raise the timeout for the probe, or expect long prompts to time out too.
     Failed(ProviderError),
-    /// The server answered but the probe cannot tell whether it read a full prompt: it did not report a prompt length, or the probe
-    /// could not size a prompt to fill the context within [`PROBE_ATTEMPTS`] (the filler is unusually sparse for this tokenizer).
+    /// The server answered but the probe cannot tell whether it read a full prompt: it did not report a prompt length for it, or the
+    /// filler is so sparse for this tokenizer (over 8 bytes per token) that the probe's size bound kept it short of the target.
     Unmeasured,
     /// Not probed, and why. Nothing was sent.
     NotProbed(NotProbedReason),
@@ -4575,29 +4645,77 @@ mod tests {
 
     // ---------------------------------------------------------------------------------------------------- probing the declared context
 
-    /// A fake server that reads the prompt and reports `bytes / bytes_per_token` prompt tokens, answering HTTP 400 (as the llama.cpp
-    /// server does) above `real_context`, or reporting at most `cut_to` (as Ollama does when it cuts).
+    /// What a fake server does with a prompt longer than its real context.
+    enum Above {
+        /// Answer HTTP 400 (as the llama.cpp server does).
+        Refuse,
+        /// Report at most this many prompt tokens, whatever the context (as Ollama does when it cuts to its own context).
+        CutAt(u64),
+        /// Read in full up to the real context; above it, report half of it (a server that cuts only when the prompt is too long).
+        HalfOfRealContext,
+    }
+
+    /// A fake server that reads the prompt and reports `bytes / bytes_per_token + overhead` prompt tokens (the overhead stands for the
+    /// chat template), and does `above` with a prompt of more than `real_context` tokens.
     struct Reads {
         bytes_per_token: f64,
+        overhead: u64,
         real_context: u64,
-        cut_to: Option<u64>,
+        above: Above,
+    }
+    impl Reads {
+        fn refusing(bytes_per_token: f64, real_context: u64) -> Self {
+            Self {
+                bytes_per_token,
+                overhead: 0,
+                real_context,
+                above: Above::Refuse,
+            }
+        }
+        fn cutting_at(bytes_per_token: f64, cut_to: u64) -> Self {
+            Self {
+                bytes_per_token,
+                overhead: 0,
+                real_context: u64::MAX,
+                above: Above::CutAt(cut_to),
+            }
+        }
+        fn cutting_above(bytes_per_token: f64, real_context: u64) -> Self {
+            Self {
+                bytes_per_token,
+                overhead: 0,
+                real_context,
+                above: Above::HalfOfRealContext,
+            }
+        }
+        fn with_overhead(mut self, overhead: u64) -> Self {
+            self.overhead = overhead;
+            self
+        }
+    }
+    fn overflow_response() -> ResponseTemplate {
+        ResponseTemplate::new(400).set_body_json(
+            json!({"error":{"code":400,"message":"the request exceeds the available context size","type":"exceed_context_size_error"}}),
+        )
     }
     impl wiremock::Respond for Reads {
         fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             let bytes = body["messages"][0]["content"].as_str().unwrap().len() as f64;
-            let mut tokens = (bytes / self.bytes_per_token) as u64;
-            if let Some(cut) = self.cut_to {
-                tokens = tokens.min(cut);
-            } else if tokens > self.real_context {
-                return ResponseTemplate::new(400).set_body_json(
-                    json!({"error":{"code":400,"message":"the request exceeds the available context size","type":"exceed_context_size_error"}}),
-                );
-            }
-            ResponseTemplate::new(200).set_body_json(chat_reporting(tokens))
+            let tokens = (bytes / self.bytes_per_token) as u64 + self.overhead;
+            let reported = match self.above {
+                Above::CutAt(cut) => tokens.min(cut),
+                Above::HalfOfRealContext if tokens > self.real_context => self.real_context / 2,
+                Above::Refuse if tokens > self.real_context => return overflow_response(),
+                _ => tokens,
+            };
+            ResponseTemplate::new(200).set_body_json(chat_reporting(reported))
         }
     }
-    async fn probing(reads: Reads, ctx: Option<u32>) -> (MockServer, ContextProbe) {
+    async fn probing(
+        reads: impl wiremock::Respond + 'static,
+        ctx: Option<u32>,
+    ) -> (MockServer, ContextProbe) {
         let s = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
@@ -4608,95 +4726,135 @@ mod tests {
         let p = a.probe_context().await;
         (s, p)
     }
+    /// The length in bytes of each probe prompt the server received, in order.
+    async fn prompt_sizes(s: &MockServer) -> Vec<usize> {
+        s.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let b: Value = serde_json::from_slice(&r.body).unwrap();
+                b["messages"][0]["content"].as_str().unwrap().len()
+            })
+            .collect()
+    }
 
     #[tokio::test]
     async fn a_server_that_reads_a_full_prompt_fits() {
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 5.0,
-                real_context: 8192,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
+        let (_s, p) = probing(Reads::refusing(5.0, 8192), Some(8192)).await;
         assert_eq!(p.verdict, ProbeVerdict::Fits);
-        assert_eq!(p.attempts, 1);
+        assert_eq!(p.attempts, 3);
         assert!(p.prompt_tokens.unwrap() as f64 >= 0.85 * p.target_tokens as f64);
         assert!(p.prompt_tokens.unwrap() <= 8192);
         assert!(p.seconds.is_some());
     }
 
     #[tokio::test]
-    async fn a_sparser_tokenizer_is_corrected_from_the_reported_count() {
-        // 7 bytes per token: the first prompt reads short, the second is sized from the count and fills the context
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 7.0,
-                real_context: 8192,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
+    async fn a_sparser_tokenizer_is_calibrated_before_the_full_prompt() {
+        // 7 bytes per token: the full prompt is sized from the calibration and fills the context at once (a guess of 5 would read short)
+        let (s, p) = probing(Reads::refusing(7.0, 8192), Some(8192)).await;
         assert_eq!(p.verdict, ProbeVerdict::Fits);
-        assert_eq!(p.attempts, 2);
+        assert_eq!(p.attempts, 3);
+        let sizes = prompt_sizes(&s).await;
+        let want = p.target_tokens as f64 * 7.0;
+        assert!((sizes[2] as f64 - want).abs() < 0.03 * want, "{sizes:?}");
     }
 
     #[tokio::test]
-    async fn a_denser_tokenizer_is_shortened_after_the_server_refuses_it() {
-        // 3 bytes per token: the first prompt is over the context (HTTP 400), the next ones are shortened until one fits
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 3.0,
-                real_context: 8192,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
+    async fn a_denser_tokenizer_is_calibrated_before_the_full_prompt_and_never_refused() {
+        // 3 bytes per token: a guess of 5 would be over the context (HTTP 400); the calibrated prompt is not
+        let (s, p) = probing(Reads::refusing(3.0, 8192), Some(8192)).await;
         assert_eq!(p.verdict, ProbeVerdict::Fits, "{p:?}");
-        assert!(p.attempts >= 2 && p.attempts <= PROBE_ATTEMPTS);
+        assert_eq!(p.attempts, 3);
+        let sizes = prompt_sizes(&s).await;
+        let want = p.target_tokens as f64 * 3.0;
+        assert!((sizes[2] as f64 - want).abs() < 0.03 * want, "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_full_prompt_refused_as_too_long_is_retried_once_shorter_and_can_still_fit() {
+        // the small samples read at 5 bytes per token but the long text is denser (3.8): the calibrated prompt is over the context
+        let denser_when_long = |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let bytes = body["messages"][0]["content"].as_str().unwrap().len();
+            let tokens = if bytes <= 8000 {
+                bytes as f64 / 5.0
+            } else {
+                bytes as f64 / 3.8
+            } as u64;
+            if tokens > 8192 {
+                overflow_response()
+            } else {
+                ResponseTemplate::new(200).set_body_json(chat_reporting(tokens))
+            }
+        };
+        let (s, p) = probing(denser_when_long, Some(8192)).await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits, "{p:?}");
+        assert_eq!(p.attempts, 4);
+        let sizes = prompt_sizes(&s).await;
+        assert!(sizes[3] < sizes[2], "{sizes:?}");
     }
 
     #[tokio::test]
     async fn a_server_that_cuts_long_prompts_is_reported_as_cutting() {
         // declared 8,192 but the server runs at 4,096 and cuts to half of that, the way Ollama does
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 5.0,
-                real_context: 4096,
-                cut_to: Some(2050),
-            },
-            Some(8192),
-        )
-        .await;
+        let (_s, p) = probing(Reads::cutting_at(5.0, 2050), Some(8192)).await;
         assert_eq!(p.verdict, ProbeVerdict::Cut);
         assert_eq!(p.prompt_tokens, Some(2050));
-        assert_eq!(p.attempts, 2);
+        assert_eq!(p.attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_reads_in_full_below_its_real_context_and_cuts_above_it_is_reported_as_cutting(
+    ) {
+        // declared 8,192, really 4,096: it reads the small prompts in full and cuts a prompt over 4,096 tokens to half the context.
+        // The cut is caused by the probe's own full-size prompt, which no sizing from a smaller one can avoid.
+        let (_s, p) = probing(Reads::cutting_above(5.0, 4096), Some(8192)).await;
+        assert_eq!(p.verdict, ProbeVerdict::Cut, "{p:?}");
+        assert_eq!(p.prompt_tokens, Some(2048));
+        assert_eq!(p.attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn the_probes_own_oversized_prompt_does_not_make_a_server_that_holds_the_target_look_cut()
+    {
+        // 3 bytes per token, real context 7,600 (above the 7,300-token target), cutting only above it. A prompt sized from a guess of 5
+        // bytes per token is about 12,000 tokens and is cut; the calibrated prompt is not over 7,600, so it is read in full.
+        let (_s, p) = probing(Reads::cutting_above(3.0, 7600), Some(8192)).await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits, "{p:?}");
+        assert_eq!(p.attempts, 3);
     }
 
     #[tokio::test]
     async fn a_server_whose_real_context_is_smaller_than_declared_fails_with_overflow() {
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 5.0,
-                real_context: 1024,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
+        let (_s, p) = probing(Reads::refusing(5.0, 1024), Some(8192)).await;
         assert_eq!(
             p.verdict,
             ProbeVerdict::Failed(ProviderError::ContextOverflow),
             "{p:?}"
         );
+        // two calibration prompts, the full prompt, and its one shorter retry
         assert_eq!(p.attempts, PROBE_ATTEMPTS);
+        assert_eq!(p.prompt_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_even_the_calibration_prompts_is_an_overflow_after_two_small_prompts(
+    ) {
+        // declared 8,192, really 512: the 4 KB sample (about 800 tokens) is refused; no full-size prompt is sent
+        let (s, p) = probing(Reads::refusing(5.0, 512), Some(8192)).await;
+        assert_eq!(
+            p.verdict,
+            ProbeVerdict::Failed(ProviderError::ContextOverflow),
+            "{p:?}"
+        );
+        assert_eq!(p.attempts, 2);
+        assert!(prompt_sizes(&s).await.iter().all(|n| *n < 6000));
     }
 
     #[tokio::test]
     async fn a_server_that_fails_on_the_long_prompt_is_a_failure_not_a_fit() {
+        // down for everything: stops at the first small prompt
         let s = MockServer::start().await;
         serve(
             &s,
@@ -4709,6 +4867,21 @@ mod tests {
             .await;
         assert_eq!(p.verdict, ProbeVerdict::Failed(ProviderError::Unavailable));
         assert_eq!(p.attempts, 1);
+
+        // answers small prompts and runs out of memory on the full one: the case the probe exists for
+        let oom_when_long = |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let bytes = body["messages"][0]["content"].as_str().unwrap().len();
+            if bytes > 10_000 {
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({"error":{"message":"CUDA error: out of memory"}}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(chat_reporting(bytes as u64 / 5))
+            }
+        };
+        let (_s, p) = probing(oom_when_long, Some(8192)).await;
+        assert_eq!(p.verdict, ProbeVerdict::Failed(ProviderError::Unavailable));
+        assert_eq!(p.attempts, 3);
     }
 
     #[tokio::test]
@@ -4718,6 +4891,37 @@ mod tests {
             .probe_context()
             .await;
         assert_eq!(p.verdict, ProbeVerdict::Unmeasured);
+        // calibration gave up at the first sample; the full prompt is still sent (a crash on it would be a Failed)
+        assert_eq!(p.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn a_normal_server_is_probed_with_at_most_three_prompts_and_only_one_is_full_size() {
+        let (s, p) = probing(Reads::refusing(5.0, 8192), Some(8192)).await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits);
+        let sizes = prompt_sizes(&s).await;
+        assert_eq!(sizes.len() as u32, p.attempts);
+        assert!(sizes.len() <= 3, "{sizes:?}");
+        // the target is about 7,300 tokens, about 36,500 bytes: one prompt of that size, the others small samples
+        assert_eq!(
+            sizes.iter().filter(|n| **n > 30_000).count(),
+            1,
+            "{sizes:?}"
+        );
+        assert!(sizes[..2].iter().all(|n| *n < 6_000), "{sizes:?}");
+        assert!(sizes[2] > 30_000, "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn the_calibration_cancels_a_fixed_template_overhead() {
+        // 40 tokens of chat template on top of 5 bytes per token. Reading the 1 KB sample alone would give about 4.2 bytes per token
+        // (a prompt of 30,700 bytes, reading 6,180 tokens, short of the 6,205 needed); the difference between the two samples gives 5.0.
+        let (s, p) = probing(Reads::refusing(5.0, 8192).with_overhead(40), Some(8192)).await;
+        assert_eq!(p.verdict, ProbeVerdict::Fits, "{p:?}");
+        assert_eq!(p.attempts, 3);
+        let sizes = prompt_sizes(&s).await;
+        let want = p.target_tokens as f64 * 5.0;
+        assert!((sizes[2] as f64 - want).abs() < 0.03 * want, "{sizes:?}");
     }
 
     #[tokio::test]
@@ -4741,25 +4945,24 @@ mod tests {
 
     #[tokio::test]
     async fn every_probe_prompt_is_unique_uncached_and_carries_the_reasoning_setting() {
-        let (s, p) = probing(
-            Reads {
-                bytes_per_token: 7.0,
-                real_context: 8192,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
-        assert_eq!(p.attempts, 2);
+        let (s, p) = probing(Reads::refusing(7.0, 8192), Some(8192)).await;
+        assert_eq!(p.attempts, 3);
         let reqs = s.received_requests().await.unwrap();
         let bodies: Vec<Value> = reqs
             .iter()
             .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect();
-        assert_ne!(
-            bodies[0]["messages"][0]["content"],
-            bodies[1]["messages"][0]["content"]
-        );
+        // no two prompts share a first line or any text, so none can be answered from a prefix cache
+        for (i, a) in bodies.iter().enumerate() {
+            for b in &bodies[i + 1..] {
+                let (x, y) = (
+                    a["messages"][0]["content"].as_str().unwrap(),
+                    b["messages"][0]["content"].as_str().unwrap(),
+                );
+                assert_ne!(x.lines().next(), y.lines().next());
+                assert_ne!(x, y);
+            }
+        }
         assert!(bodies.iter().all(|b| b["cache_prompt"] == json!(false)));
         assert!(bodies
             .iter()
@@ -4772,9 +4975,14 @@ mod tests {
         })
         .probe_context()
         .await;
-        let b: Value =
-            serde_json::from_slice(&s2.received_requests().await.unwrap()[0].body).unwrap();
-        assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": false}));
+        // every prompt of the probe, the calibration ones too, carries the switch
+        let reqs = s2.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        for r in reqs {
+            let b: Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": false}));
+            assert_eq!(b["cache_prompt"], json!(false));
+        }
     }
 
     #[test]
@@ -4933,34 +5141,19 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_refuses_rather_than_cuts_is_an_overflow_not_a_cut() {
         // declared 8,192, really 6,000: it answers HTTP 400 above that and reads everything below it in full
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 5.0,
-                real_context: 6000,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
+        let (_s, p) = probing(Reads::refusing(5.0, 6000), Some(8192)).await;
         assert_eq!(
             p.verdict,
             ProbeVerdict::Failed(ProviderError::ContextOverflow),
             "{p:?}"
         );
+        assert_eq!(p.attempts, PROBE_ATTEMPTS);
     }
 
     #[tokio::test]
     async fn an_implausible_count_never_grows_the_next_prompt_past_8_bytes_per_context_token() {
         // a server reporting a prompt of 1 token whatever it is sent
-        let (s, p) = probing(
-            Reads {
-                bytes_per_token: 5.0,
-                real_context: 8192,
-                cut_to: Some(1),
-            },
-            Some(8192),
-        )
-        .await;
+        let (s, p) = probing(Reads::cutting_at(5.0, 1), Some(8192)).await;
         assert_eq!(p.verdict, ProbeVerdict::Cut);
         for r in s.received_requests().await.unwrap() {
             let b: Value = serde_json::from_slice(&r.body).unwrap();
@@ -4972,15 +5165,7 @@ mod tests {
     #[tokio::test]
     async fn cutting_to_a_small_fraction_of_a_large_context_sends_a_bounded_prompt() {
         // declared 131,072, the server cuts to 2,050: the corrected size would be ~290 bytes per token without the bound
-        let (s, p) = probing(
-            Reads {
-                bytes_per_token: 5.0,
-                real_context: 4096,
-                cut_to: Some(2050),
-            },
-            Some(131_072),
-        )
-        .await;
+        let (s, p) = probing(Reads::cutting_at(5.0, 2050), Some(131_072)).await;
         assert_eq!(p.verdict, ProbeVerdict::Cut);
         let largest = s
             .received_requests()
@@ -5035,15 +5220,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_reads_everything_but_could_not_be_filled_is_unmeasured_not_cut() {
         // 10 bytes per token: every prompt is read in full, but the 8-bytes-per-token bound means the target is never reached
-        let (_s, p) = probing(
-            Reads {
-                bytes_per_token: 10.0,
-                real_context: 8192,
-                cut_to: None,
-            },
-            Some(8192),
-        )
-        .await;
+        let (_s, p) = probing(Reads::refusing(10.0, 8192), Some(8192)).await;
         assert_eq!(p.verdict, ProbeVerdict::Unmeasured, "{p:?}");
     }
 
