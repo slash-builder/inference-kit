@@ -165,16 +165,21 @@ impl AnthropicAdapter {
             .map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry_after = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified by its status alone
-            Err(_) if status != 200 => String::new(),
-            Err(e) => return Err(transport_error(e)),
-        };
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
         if status != 200 {
+            // an oversized error body is not read, and one that breaks while it is read is not a network fault: the status alone
+            // classifies it
+            let body = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(classify(status, retry_after, &body));
         }
+        let bytes = read
+            .map_err(transport_error)?
+            .ok_or(ProviderError::InvalidResponse)?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Ok(parse_models(&self.cfg.provider_id, &body, today))
     }
 }
@@ -329,10 +334,31 @@ impl ProviderAdapter for AnthropicAdapter {
         };
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified and charged by its status alone (below), not as a network fault
-            Err(_) if status != 200 => String::new(),
+        // never more than the cap in memory, announced length or not
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
+        if status != 200 {
+            // an error status is released, except the few a gateway uses when it gave up on a call the vendor may have finished; an
+            // oversized error body, or one that breaks while it is read, is not read: the status alone classifies it and decides the
+            // charge (only a 200 whose body breaks is charged as possibly billed)
+            if super::status_may_have_been_billed(status) {
+                self.ledger.settle_reserved(reservation);
+            } else {
+                self.ledger.release(reservation);
+            }
+            let body: Value = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
+            return Err(classify(status, retry, &body));
+        }
+        let bytes = match read {
+            Ok(Some(b)) => b,
+            // a 200 was answered, so it may have been billed; one over the cap is not an answer
+            Ok(None) => {
+                self.ledger.settle_reserved(reservation);
+                return Err(ProviderError::InvalidResponse);
+            }
             Err(e) => {
                 // a 200 was accepted and its reply broke: the vendor may have billed it
                 if may_have_been_billed(&e) {
@@ -343,16 +369,7 @@ impl ProviderAdapter for AnthropicAdapter {
                 return Err(transport_error(e));
             }
         };
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if status != 200 {
-            // an error status is released, except the few a gateway uses when it gave up on a call the vendor may have finished
-            if super::status_may_have_been_billed(status) {
-                self.ledger.settle_reserved(reservation);
-            } else {
-                self.ledger.release(reservation);
-            }
-            return Err(classify(status, retry, &body));
-        }
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
 
         let usage = Usage {
             input_tokens: body["usage"]["input_tokens"].as_u64().unwrap_or(0),
@@ -405,7 +422,7 @@ impl ProviderAdapter for AnthropicAdapter {
             finish: finish_of(body["stop_reason"].as_str().unwrap_or("end_turn")),
             model_served: served,
             bytes_sent,
-            bytes_received: text.len() as u64,
+            bytes_received: bytes.len() as u64,
         })
     }
 }
@@ -1262,6 +1279,144 @@ mod tests {
         assert_eq!(
             AnthropicConfig::new("k", "m", PRICING).connect_timeout,
             Duration::from_secs(10)
+        );
+    }
+
+    // ------------------------------------------------------------------------------------------------------ bounded replies
+
+    async fn serve_raw(s: &MockServer, status: u16, body: String) {
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_raw(body.into_bytes(), "application/json"),
+            )
+            .mount(s)
+            .await;
+    }
+    /// A valid reply padded with trailing whitespace (still valid JSON) to exactly `bytes` bytes.
+    fn padded_to(bytes: usize) -> String {
+        let body = serde_json::to_string(&ok_body("end_turn", "fits")).unwrap();
+        format!("{body}{}", " ".repeat(bytes - body.len()))
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_read_up_to_1_mib_and_no_further_and_an_over_cap_one_is_charged_as_billed() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let s = MockServer::start().await;
+        serve_raw(&s, 200, padded_to(MAX_RESPONSE_BYTES)).await;
+        let (a, _) = adapter(&s, 10_000_000);
+        assert_eq!(
+            text_of(&a.call(&req("hi")).await.unwrap()),
+            "fits",
+            "exactly the cap is read"
+        );
+        for over in [MAX_RESPONSE_BYTES + 1, 8 * MAX_RESPONSE_BYTES] {
+            let s = MockServer::start().await;
+            serve_raw(&s, 200, padded_to(over)).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&req("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{over} bytes"
+            );
+            assert_eq!(
+                ledger.spent(),
+                worst_for_hi(),
+                "a 200 that came back was possibly billed: never zero"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endless_chunked_reply_without_a_length_is_cut_off_at_the_cap() {
+        let base = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = adapter_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(20),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            a.call(&req("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+        assert_eq!(
+            a.discover_models("2026-01-01").await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    /// An error body past the cap is not read, so what it says cannot reclassify the call: the status alone does. (Within the cap the
+    /// same body says "prompt is too long", a `ContextOverflow`; the test pins that too, so it is the cap that makes the difference.)
+    #[tokio::test]
+    async fn an_oversized_error_body_is_classified_by_its_status_alone_and_released() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let too_long = |size: usize| {
+            let head = r#"{"error":{"type":"invalid_request_error","message":"prompt is too long"},"pad":""#;
+            format!("{head}{}\"}}", "x".repeat(size - head.len() - 2))
+        };
+        for (size, want) in [
+            (MAX_RESPONSE_BYTES, ProviderError::ContextOverflow),
+            (MAX_RESPONSE_BYTES + 1, ProviderError::Other),
+        ] {
+            let s = MockServer::start().await;
+            serve_raw(&s, 400, too_long(size)).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(a.call(&req("hi")).await.unwrap_err(), want, "{size}");
+            assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+            Mock::given(method("GET"))
+                .and(path("/v1/models"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_raw(too_long(size).into_bytes(), "application/json"),
+                )
+                .mount(&s)
+                .await;
+            assert_eq!(
+                a.discover_models("2026-01-01").await.unwrap_err(),
+                want,
+                "{size} listing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_listing_is_read_up_to_1_mib_and_no_further() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let listing = |pad: usize| {
+            let head = r#"{"data":[{"id":"claude-a"}]}"#;
+            format!("{head}{}", " ".repeat(pad - head.len()))
+        };
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(listing(MAX_RESPONSE_BYTES).into_bytes(), "application/json"),
+            )
+            .mount(&s)
+            .await;
+        let (a, _) = adapter(&s, 1);
+        assert_eq!(a.discover_models("2026-01-01").await.unwrap().len(), 1);
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                listing(MAX_RESPONSE_BYTES + 1).into_bytes(),
+                "application/json",
+            ))
+            .mount(&s)
+            .await;
+        let (a, _) = adapter(&s, 1);
+        assert_eq!(
+            a.discover_models("2026-01-01").await.unwrap_err(),
+            ProviderError::InvalidResponse
         );
     }
 }
