@@ -25,8 +25,8 @@ pub enum ConfigError {
     /// A credential name was configured but cannot be loaded now.
     CredentialUnavailable,
     /// The base URL cannot be parsed, has no host, has a scheme other than http(s), user-info, a query or a fragment, or belongs to a
-    /// provider that leaves the home and is not `https` (plain http is accepted there only on a loopback IP literal; see
-    /// [`check_remote_scheme`]).
+    /// provider that leaves the home and is not `https` (plain http is accepted there only on a loopback IP literal such as
+    /// `http://127.0.0.1:8080` or `http://[::1]:8080`; a loopback name such as `localhost` is not excepted).
     BadUrl,
     HttpClient,
     /// A provider that leaves the home was given prices that cannot cap every kind of request it offers (a zero input or output rate), so
