@@ -114,7 +114,7 @@ impl GeminiAdapter {
             kinds.push(RequestKind::Embedding);
         }
         budget.validate(&kinds)?;
-        let base = super::remote_base(&cfg.base_url)?;
+        let base = crate::remote_url::remote_base(&cfg.base_url)?;
         creds
             .get(&cfg.credential_name)
             .map_err(|_| ConfigError::CredentialUnavailable)?;
@@ -136,7 +136,7 @@ impl GeminiAdapter {
     }
 
     fn url(&self, path: &str) -> String {
-        super::endpoint(&self.base, path)
+        crate::remote_url::endpoint(&self.base, path)
     }
 
     fn key(&self) -> Result<String, ProviderError> {
