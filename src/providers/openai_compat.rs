@@ -3876,34 +3876,13 @@ mod tests {
         assert!(a.list_models().await.unwrap().is_empty());
     }
 
-    /// A server that answers with a chunked body (no length announced) that never stops: only the running total can cut it off.
-    fn endless_chunked_server() -> String {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-        let addr = listener.local_addr().expect("local address").to_string();
-        std::thread::spawn(move || {
-            while let Ok((mut conn, _)) = listener.accept() {
-                let mut buf = [0u8; 65536];
-                let _ = conn.read(&mut buf);
-                let _ = conn.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n",
-                );
-                let chunk = format!("{:x}\r\n{}\r\n", 16 * 1024, " ".repeat(16 * 1024));
-                // stops when the client hangs up (or after 64 MiB, far past the cap)
-                for _ in 0..4096 {
-                    if conn.write_all(chunk.as_bytes()).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        addr
-    }
-
     #[tokio::test]
     async fn an_endless_chunked_listing_is_cut_off_at_the_cap() {
         let mut c = OpenAiCompatConfig::ollama("m");
-        c.base_url = format!("http://{}", endless_chunked_server());
+        c.base_url = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
         c.timeout = Duration::from_secs(20);
         let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
         assert_eq!(a.list_models().await, Err(ProviderError::Other));
@@ -4231,7 +4210,10 @@ mod tests {
     #[tokio::test]
     async fn an_endless_chunked_chat_or_embedding_reply_without_a_length_is_cut_off_at_the_cap() {
         let mut c = OpenAiCompatConfig::ollama("m");
-        c.base_url = format!("http://{}", endless_chunked_server());
+        c.base_url = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
         c.embedding_model = Some("e".into());
         c.timeout = Duration::from_secs(20);
         let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
@@ -4247,7 +4229,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_saas_reply_was_answered_so_it_is_charged_at_the_reserved_worst_case() {
-        let base = format!("http://{}", endless_chunked_server());
+        let base = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
         let ledger = Arc::new(Ledger::new(10_000_000));
         let a = saas_at(
             &base,

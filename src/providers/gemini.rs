@@ -188,16 +188,21 @@ impl GeminiAdapter {
             .map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified by its status alone
-            Err(_) if status != 200 => String::new(),
-            Err(e) => return Err(transport_error(e)),
-        };
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
         if status != 200 {
+            // an oversized error body is not read, and one that breaks while it is read is not a network fault: the status alone
+            // classifies it
+            let body = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(classify(status, retry, &body));
         }
+        let bytes = read
+            .map_err(transport_error)?
+            .ok_or(ProviderError::InvalidResponse)?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Ok(parse_models(&self.cfg.provider_id, &body, today))
     }
 
@@ -222,22 +227,33 @@ impl GeminiAdapter {
             .map_err(transport_failure)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified and charged by its status alone (below), not as a network fault; only a
-            // 200 whose body breaks is charged as possibly billed
-            Err(_) if status != 200 => String::new(),
-            Err(e) => return Err(transport_failure(e)),
-        };
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // never more than the cap in memory, announced length or not
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
         if status != 200 {
-            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished
+            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished; an
+            // oversized error body, or one that breaks while it is read, is not read: the status alone classifies it and decides the
+            // charge (only a 200 whose body breaks is charged as possibly billed)
+            let parsed: Value = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(PostFailure {
                 err: classify(status, retry, &parsed),
                 maybe_billed: super::status_may_have_been_billed(status),
             });
         }
-        Ok((sent, parsed, text.len() as u64))
+        // a 200 whose body breaks while it is read may have been billed
+        let bytes = read.map_err(transport_failure)?;
+        // a 200 was answered, so it may have been billed; one over the cap is not an answer
+        let Some(bytes) = bytes else {
+            return Err(PostFailure {
+                err: ProviderError::InvalidResponse,
+                maybe_billed: true,
+            });
+        };
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Ok((sent, parsed, bytes.len() as u64))
     }
 
     async fn generate(
@@ -1572,5 +1588,154 @@ mod tests {
             GeminiConfig::new("k", "m").connect_timeout,
             Duration::from_secs(10)
         );
+    }
+
+    // ------------------------------------------------------------------------------------------------------ bounded replies
+
+    async fn serve_raw(s: &MockServer, route: &str, status: u16, body: String) {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_raw(body.into_bytes(), "application/json"),
+            )
+            .mount(s)
+            .await;
+    }
+    /// `body` padded with trailing whitespace (still valid JSON) to exactly `bytes` bytes.
+    fn padded_to(body: &Value, bytes: usize) -> String {
+        let body = serde_json::to_string(body).unwrap();
+        format!("{body}{}", " ".repeat(bytes - body.len()))
+    }
+    const CHAT: &str = "/v1beta/models/gemini-test:generateContent";
+    const EMBED: &str = "/v1beta/models/embed-test:batchEmbedContents";
+
+    #[tokio::test]
+    async fn a_reply_is_read_up_to_1_mib_and_no_further_and_an_over_cap_one_is_charged_as_billed() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let chat = ok("STOP", "fits");
+        let emb = json!({"embeddings":[{"values":[1.0]}]});
+        let s = MockServer::start().await;
+        serve_raw(&s, CHAT, 200, padded_to(&chat, MAX_RESPONSE_BYTES)).await;
+        serve_raw(&s, EMBED, 200, padded_to(&emb, MAX_RESPONSE_BYTES)).await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+        assert_eq!(out(&a.call(&text("hi")).await.unwrap()), "fits");
+        assert!(
+            a.call(&embed_req(&["a"])).await.is_ok(),
+            "exactly the cap is read"
+        );
+        for over in [MAX_RESPONSE_BYTES + 1, 8 * MAX_RESPONSE_BYTES] {
+            let s = MockServer::start().await;
+            serve_raw(&s, CHAT, 200, padded_to(&chat, over)).await;
+            serve_raw(&s, EMBED, 200, padded_to(&emb, over)).await;
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "chat {over} bytes"
+            );
+            assert_eq!(
+                ledger.spent(),
+                worst_for_hi(),
+                "a 200 that came back was possibly billed: never zero"
+            );
+            assert_eq!(
+                a.call(&embed_req(&["a"])).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "embed {over} bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endless_chunked_reply_without_a_length_is_cut_off_at_the_cap() {
+        let base = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = gemini_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(20),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+        assert_eq!(
+            a.call(&embed_req(&["a"])).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(
+            a.discover_models("2026-01-01").await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    /// An error body past the cap is not read, so what it says cannot reclassify the call: the status alone does. (Within the cap the
+    /// same body says "input token count", a `ContextOverflow`; the test pins that too, so it is the cap that makes the difference.)
+    #[tokio::test]
+    async fn an_oversized_error_body_is_classified_by_its_status_alone_and_released() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let too_long = |size: usize| {
+            let head = r#"{"error":{"status":"INVALID_ARGUMENT","message":"input token count exceeds the limit"},"pad":""#;
+            format!("{head}{}\"}}", "x".repeat(size - head.len() - 2))
+        };
+        for (size, want) in [
+            (MAX_RESPONSE_BYTES, ProviderError::ContextOverflow),
+            (MAX_RESPONSE_BYTES + 1, ProviderError::Other),
+        ] {
+            let s = MockServer::start().await;
+            serve_raw(&s, CHAT, 400, too_long(size)).await;
+            serve_raw(&s, EMBED, 400, too_long(size)).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(a.call(&text("hi")).await.unwrap_err(), want, "{size}");
+            assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+            Mock::given(method("GET"))
+                .and(path("/v1beta/models"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_raw(too_long(size).into_bytes(), "application/json"),
+                )
+                .mount(&s)
+                .await;
+            assert_eq!(
+                a.discover_models("2026-01-01").await.unwrap_err(),
+                want,
+                "{size} listing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_listing_is_read_up_to_1_mib_and_no_further() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let listing = |size: usize| {
+            padded_to(
+                &json!({"models":[{"name":"models/g","supportedGenerationMethods":["generateContent"]}]}),
+                size,
+            )
+        };
+        for (size, fits) in [(MAX_RESPONSE_BYTES, true), (MAX_RESPONSE_BYTES + 1, false)] {
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1beta/models"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(listing(size).into_bytes(), "application/json"),
+                )
+                .mount(&s)
+                .await;
+            let (a, _) = adapter(&s, 1);
+            match a.discover_models("2026-01-01").await {
+                Ok(cards) => assert!(fits && cards.len() == 1),
+                Err(e) => assert!(!fits && e == ProviderError::InvalidResponse, "{e:?}"),
+            }
+        }
     }
 }

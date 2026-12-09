@@ -385,6 +385,30 @@ pub(crate) mod test_support {
         addr
     }
 
+    /// A server that answers with a chunked body (no length announced) that never stops: only the running total can cut it off.
+    pub(crate) fn endless_chunked_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("local address").to_string();
+        std::thread::spawn(move || {
+            while let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 65536];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n",
+                );
+                let chunk = format!("{:x}\r\n{}\r\n", 16 * 1024, " ".repeat(16 * 1024));
+                // stops when the client hangs up (or after 64 MiB, far past the cap)
+                for _ in 0..4096 {
+                    if conn.write_all(chunk.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
     /// A credential source that works until told to fail: the adapter is built with it, then the credential disappears before the call.
     pub(crate) struct Vanishing {
         pub(crate) value: String,
