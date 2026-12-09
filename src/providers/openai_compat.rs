@@ -663,8 +663,9 @@ impl OpenAiCompatAdapter {
     /// Every prompt is filler text with a unique first line, so a server's prefix cache cannot answer it from memory (and the llama.cpp
     /// server is also asked not to cache it). On slow hardware the one full read still takes a minute or more. Nothing is charged: it is
     /// refused ([`ProbeVerdict::NotProbed`]) for a third-party provider and for a model a local server only proxies to one, and without
-    /// a declared context there is nothing to probe. This calibrated design is tested against fake servers only; it has not been run
-    /// against a real one.
+    /// a declared context there is nothing to probe. The calibrated design is tested against fake servers, and was run once against a real
+    /// llama.cpp server (a working layout: `Fits`; a layout that ran out of graphics memory on a full prompt: `Failed`); a server that
+    /// cuts above its real context (Ollama) was tested against the fake server only.
     pub async fn probe_context(&self) -> ContextProbe {
         let mut probe = ContextProbe {
             context_tokens: self.cfg.context_tokens.filter(|c| *c > 0),
