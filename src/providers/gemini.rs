@@ -8,6 +8,11 @@
 //! - **thinking tokens are billed as output** (`thoughtsTokenCount` is added to the output count) and cached tokens are priced as cache reads;
 //! - errors map to classes and **never carry the upstream body or any header**; a daily-quota 429 is `BudgetExceeded` (it will not clear by
 //!   retrying), an ordinary rate limit is `RateLimited`, and the 400 that Google returns for a bad key is `Auth`;
+//! - **replies are bounded and fail closed**: a reply is read up to [`MAX_RESPONSE_BYTES`](super::MAX_RESPONSE_BYTES) (1 MiB) and no further; a
+//!   200 that is over the cap, not a JSON object, or without the documented fields (`candidates[0].finishReason` and its `content.parts`, with
+//!   the two exceptions the API makes: a blocked prompt, and a blocked or cut-off candidate that carries no content) is
+//!   [`ProviderError::InvalidResponse`], never an `Ok` with empty text. It was answered, so it is charged from its usage if well typed, else
+//!   at the reserved worst case;
 //! - embeddings go through `batchEmbedContents`; `model_served` records which embedding model produced the vectors, because two Gemini
 //!   embedding models have incompatible vector spaces and a silent swap would corrupt an index.
 //!
@@ -188,16 +193,21 @@ impl GeminiAdapter {
             .map_err(transport_error)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified by its status alone
-            Err(_) if status != 200 => String::new(),
-            Err(e) => return Err(transport_error(e)),
-        };
-        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
         if status != 200 {
+            // an oversized error body is not read, and one that breaks while it is read is not a network fault: the status alone
+            // classifies it
+            let body = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(classify(status, retry, &body));
         }
+        let bytes = read
+            .map_err(transport_error)?
+            .ok_or(ProviderError::InvalidResponse)?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Ok(parse_models(&self.cfg.provider_id, &body, today))
     }
 
@@ -222,22 +232,39 @@ impl GeminiAdapter {
             .map_err(transport_failure)?;
         let status = resp.status().as_u16();
         let retry = retry_after(resp.headers());
-        let text = match resp.text().await {
-            Ok(t) => t,
-            // an error status whose body breaks is classified and charged by its status alone (below), not as a network fault; only a
-            // 200 whose body breaks is charged as possibly billed
-            Err(_) if status != 200 => String::new(),
-            Err(e) => return Err(transport_failure(e)),
-        };
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // never more than the cap in memory, announced length or not
+        let read = super::read_capped(resp, super::MAX_RESPONSE_BYTES).await;
         if status != 200 {
-            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished
+            // an error status is not billed, except the few a gateway uses when it gave up on a call the vendor may have finished; an
+            // oversized error body, or one that breaks while it is read, is not read: the status alone classifies it and decides the
+            // charge (only a 200 whose body breaks is charged as possibly billed)
+            let parsed: Value = read
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
             return Err(PostFailure {
                 err: classify(status, retry, &parsed),
                 maybe_billed: super::status_may_have_been_billed(status),
             });
         }
-        Ok((sent, parsed, text.len() as u64))
+        // a 200 whose body breaks while it is read may have been billed
+        let bytes = read.map_err(transport_failure)?;
+        // a 200 was answered, so it may have been billed; one over the cap is not an answer
+        let Some(bytes) = bytes else {
+            return Err(PostFailure {
+                err: ProviderError::InvalidResponse,
+                maybe_billed: true,
+            });
+        };
+        // a 200 that is not a JSON object is not an answer (it was answered, so it may have been billed)
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) if v.is_object() => Ok((sent, v, bytes.len() as u64)),
+            _ => Err(PostFailure {
+                err: ProviderError::InvalidResponse,
+                maybe_billed: true,
+            }),
+        }
     }
 
     async fn generate(
@@ -297,31 +324,8 @@ impl GeminiAdapter {
             self.budget.ledger.settle_reserved(reservation);
         }
 
-        let cand = &resp["candidates"][0];
-        let parts = cand["content"]["parts"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let blocked_prompt = !resp["promptFeedback"]["blockReason"].is_null() && cand.is_null();
-        let finish = if blocked_prompt {
-            FinishReason::ContentFilter
-        } else if parts.iter().any(|x| x.get("functionCall").is_some()) {
-            FinishReason::ToolCalls
-        } else {
-            match cand["finishReason"].as_str().unwrap_or("STOP") {
-                "MAX_TOKENS" => FinishReason::Length,
-                "STOP" => FinishReason::Stop,
-                // SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII, IMAGE_SAFETY, LANGUAGE, ...: blocked, not retried elsewhere
-                "FINISH_REASON_UNSPECIFIED" | "OTHER" => FinishReason::Stop,
-                _ => FinishReason::ContentFilter,
-            }
-        };
-        let completion: String = parts
-            .iter()
-            .filter(|x| x["thought"] != true)
-            .filter_map(|x| x["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("");
+        // after any spend is settled above: a reply of the wrong shape was billed all the same
+        let (finish, completion) = candidate_answer(&resp)?;
         let served = resp["modelVersion"]
             .as_str()
             .unwrap_or(&self.cfg.model)
@@ -383,33 +387,21 @@ impl GeminiAdapter {
         };
         // the batch endpoint reports no usage: the reserved estimate (input at the input rate) is what is charged
         self.budget.ledger.settle_reserved(reservation);
-        let mut vectors: Vec<Vec<f32>> = resp["embeddings"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|e| {
-                        e["values"]
-                            .as_array()
-                            .map(|v| {
-                                v.iter()
-                                    .filter_map(Value::as_f64)
-                                    .map(|x| x as f32)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // fails closed: a missing or non-array `embeddings`, an entry without a `values` array, or any element that is not a finite number
+        // is `InvalidResponse`, as is a count or an empty vector that does not match the request
+        let mut vectors: Vec<Vec<f32>> = resp
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .ok_or(ProviderError::InvalidResponse)?
+            .iter()
+            .map(|e| super::finite_f32_vector(e.get("values").unwrap_or(&Value::Null)))
+            .collect::<Result<_, _>>()?;
         if vectors.len() != p.inputs.len() || vectors.iter().any(Vec::is_empty) {
-            return Err(ProviderError::Other);
+            return Err(ProviderError::InvalidResponse);
         }
         if p.normalize {
             for v in &mut vectors {
-                let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if n > 0.0 {
-                    v.iter_mut().for_each(|x| *x /= n);
-                }
+                super::normalize_in_place(v)?;
             }
         }
         let dimensions = vectors.first().map_or(0, Vec::len);
@@ -430,6 +422,75 @@ impl GeminiAdapter {
             bytes_received: received,
         })
     }
+}
+
+/// What a `generateContent` reply says: how it finished and its text (thought parts left out). **Fails closed**
+/// ([`ProviderError::InvalidResponse`]) on anything that is not the documented shape:
+/// - with no candidate, a `promptFeedback.blockReason` that is a string is the one valid reply (the prompt itself was blocked: a
+///   content-filter result with no text); without it, `candidates` missing, empty or not an array is invalid;
+/// - the first candidate not an object, or its `finishReason` missing or not a string;
+/// - `content` not an object, `parts` not an array, a part that is not an object, or a `text` that is not a string;
+/// - a normal stop (`STOP`, `OTHER`, unspecified) or a function call with no `parts` at all. A candidate that ended in `MAX_TOKENS` or
+///   was blocked (`SAFETY`, `RECITATION`, ...) may carry no content: Gemini omits it, and the empty text is the result.
+fn candidate_answer(resp: &Value) -> Result<(FinishReason, String), ProviderError> {
+    let bad = ProviderError::InvalidResponse;
+    let candidates: &[Value] = match resp.get("candidates") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad),
+    };
+    let Some(cand) = candidates.first() else {
+        return match resp
+            .get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+        {
+            Some(Value::String(_)) => Ok((FinishReason::ContentFilter, String::new())),
+            _ => Err(bad),
+        };
+    };
+    let cand = cand.as_object().ok_or(bad.clone())?;
+    let reason = cand
+        .get("finishReason")
+        .and_then(Value::as_str)
+        .ok_or(bad.clone())?;
+    let parts: Option<&Vec<Value>> = match cand.get("content") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(c)) => match c.get("parts") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(p)) => Some(p),
+            Some(_) => return Err(bad),
+        },
+        Some(_) => return Err(bad),
+    };
+    let mut completion = String::new();
+    let mut calls_a_function = false;
+    for part in parts.map(Vec::as_slice).unwrap_or_default() {
+        let part = part.as_object().ok_or(bad.clone())?;
+        calls_a_function |= part.contains_key("functionCall");
+        match part.get("text") {
+            None => {}
+            Some(Value::String(t)) if part.get("thought") != Some(&Value::Bool(true)) => {
+                completion.push_str(t)
+            }
+            Some(Value::String(_)) => {}
+            Some(_) => return Err(bad),
+        }
+    }
+    let finish = if calls_a_function {
+        FinishReason::ToolCalls
+    } else {
+        match reason {
+            "MAX_TOKENS" => FinishReason::Length,
+            "STOP" => FinishReason::Stop,
+            // SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII, IMAGE_SAFETY, LANGUAGE, ...: blocked, not retried elsewhere
+            "FINISH_REASON_UNSPECIFIED" | "OTHER" => FinishReason::Stop,
+            _ => FinishReason::ContentFilter,
+        }
+    };
+    if parts.is_none() && matches!(finish, FinishReason::Stop | FinishReason::ToolCalls) {
+        return Err(bad);
+    }
+    Ok((finish, completion))
 }
 
 fn transport_error(e: reqwest::Error) -> ProviderError {
@@ -994,7 +1055,10 @@ mod tests {
             session_id: None,
             request_id: None,
         });
-        assert_eq!(a2.call(&two).await.unwrap_err(), ProviderError::Other);
+        assert_eq!(
+            a2.call(&two).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
     }
 
     #[test]
@@ -1572,5 +1636,589 @@ mod tests {
             GeminiConfig::new("k", "m").connect_timeout,
             Duration::from_secs(10)
         );
+    }
+
+    // ------------------------------------------------------------------------------------------------------ bounded replies
+
+    async fn serve_raw(s: &MockServer, route: &str, status: u16, body: String) {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_raw(body.into_bytes(), "application/json"),
+            )
+            .mount(s)
+            .await;
+    }
+    /// `body` padded with trailing whitespace (still valid JSON) to exactly `bytes` bytes.
+    fn padded_to(body: &Value, bytes: usize) -> String {
+        let body = serde_json::to_string(body).unwrap();
+        format!("{body}{}", " ".repeat(bytes - body.len()))
+    }
+    const CHAT: &str = "/v1beta/models/gemini-test:generateContent";
+    const EMBED: &str = "/v1beta/models/embed-test:batchEmbedContents";
+
+    #[tokio::test]
+    async fn a_reply_is_read_up_to_1_mib_and_no_further_and_an_over_cap_one_is_charged_as_billed() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let chat = ok("STOP", "fits");
+        let emb = json!({"embeddings":[{"values":[1.0]}]});
+        let s = MockServer::start().await;
+        serve_raw(&s, CHAT, 200, padded_to(&chat, MAX_RESPONSE_BYTES)).await;
+        serve_raw(&s, EMBED, 200, padded_to(&emb, MAX_RESPONSE_BYTES)).await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+        assert_eq!(out(&a.call(&text("hi")).await.unwrap()), "fits");
+        assert!(
+            a.call(&embed_req(&["a"])).await.is_ok(),
+            "exactly the cap is read"
+        );
+        for over in [MAX_RESPONSE_BYTES + 1, 8 * MAX_RESPONSE_BYTES] {
+            let s = MockServer::start().await;
+            serve_raw(&s, CHAT, 200, padded_to(&chat, over)).await;
+            serve_raw(&s, EMBED, 200, padded_to(&emb, over)).await;
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "chat {over} bytes"
+            );
+            assert_eq!(
+                ledger.spent(),
+                worst_for_hi(),
+                "a 200 that came back was possibly billed: never zero"
+            );
+            assert_eq!(
+                a.call(&embed_req(&["a"])).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "embed {over} bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endless_chunked_reply_without_a_length_is_cut_off_at_the_cap() {
+        let base = format!(
+            "http://{}",
+            super::super::test_support::endless_chunked_server()
+        );
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = gemini_at(
+            &base,
+            key_source(),
+            &ledger,
+            Duration::from_secs(20),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+        assert_eq!(
+            a.call(&embed_req(&["a"])).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(
+            a.discover_models("2026-01-01").await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+    }
+
+    /// An error body past the cap is not read, so what it says cannot reclassify the call: the status alone does. (Within the cap the
+    /// same body says "input token count", a `ContextOverflow`; the test pins that too, so it is the cap that makes the difference.)
+    #[tokio::test]
+    async fn an_oversized_error_body_is_classified_by_its_status_alone_and_released() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let too_long = |size: usize| {
+            let head = r#"{"error":{"status":"INVALID_ARGUMENT","message":"input token count exceeds the limit"},"pad":""#;
+            format!("{head}{}\"}}", "x".repeat(size - head.len() - 2))
+        };
+        for (size, want) in [
+            (MAX_RESPONSE_BYTES, ProviderError::ContextOverflow),
+            (MAX_RESPONSE_BYTES + 1, ProviderError::Other),
+        ] {
+            let s = MockServer::start().await;
+            serve_raw(&s, CHAT, 400, too_long(size)).await;
+            serve_raw(&s, EMBED, 400, too_long(size)).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(a.call(&text("hi")).await.unwrap_err(), want, "{size}");
+            assert_eq!((ledger.spent(), ledger.available()), (0, 10_000_000));
+            Mock::given(method("GET"))
+                .and(path("/v1beta/models"))
+                .respond_with(
+                    ResponseTemplate::new(400)
+                        .set_body_raw(too_long(size).into_bytes(), "application/json"),
+                )
+                .mount(&s)
+                .await;
+            assert_eq!(
+                a.discover_models("2026-01-01").await.unwrap_err(),
+                want,
+                "{size} listing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_listing_is_read_up_to_1_mib_and_no_further() {
+        use crate::providers::MAX_RESPONSE_BYTES;
+        let listing = |size: usize| {
+            padded_to(
+                &json!({"models":[{"name":"models/g","supportedGenerationMethods":["generateContent"]}]}),
+                size,
+            )
+        };
+        for (size, fits) in [(MAX_RESPONSE_BYTES, true), (MAX_RESPONSE_BYTES + 1, false)] {
+            let s = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/v1beta/models"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(listing(size).into_bytes(), "application/json"),
+                )
+                .mount(&s)
+                .await;
+            let (a, _) = adapter(&s, 1);
+            match a.discover_models("2026-01-01").await {
+                Ok(cards) => assert!(fits && cards.len() == 1),
+                Err(e) => assert!(!fits && e == ProviderError::InvalidResponse, "{e:?}"),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------ fail closed on shape
+
+    fn not_an_object() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "truncated",
+                r#"{"candidates":[{"content":{"parts":[{"text":"hal"#.into(),
+            ),
+            ("not json", "hello".into()),
+            ("empty body", String::new()),
+            ("null", "null".into()),
+            ("array", "[]".into()),
+            ("string", r#""an answer""#.into()),
+            ("number", "42".into()),
+        ]
+    }
+    /// An object that is not a `generateContent` reply: each is `ok("STOP", "hello")` with one thing wrong, and a usage small enough to
+    /// be told from the worst case.
+    fn wrong_shape() -> Vec<(&'static str, Value)> {
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut b = ok("STOP", "hello");
+            b["usageMetadata"] = json!({"promptTokenCount":3,"candidatesTokenCount":2});
+            f(&mut b);
+            b
+        };
+        vec![
+            ("empty object", json!({})),
+            (
+                "an error object",
+                json!({"error":{"code":400,"message":"x","status":"INVALID_ARGUMENT"}}),
+            ),
+            (
+                "no candidates",
+                with(&|b| {
+                    b.as_object_mut().unwrap().remove("candidates");
+                }),
+            ),
+            (
+                "candidates empty and nothing blocked",
+                with(&|b| b["candidates"] = json!([])),
+            ),
+            ("candidates null", with(&|b| b["candidates"] = Value::Null)),
+            (
+                "candidates an object",
+                with(&|b| {
+                    b["candidates"] =
+                        json!({"content":{"parts":[{"text":"x"}]},"finishReason":"STOP"})
+                }),
+            ),
+            (
+                "candidates a string",
+                with(&|b| b["candidates"] = json!("x")),
+            ),
+            (
+                "candidate not an object",
+                with(&|b| b["candidates"] = json!(["x"])),
+            ),
+            (
+                "blockReason not a string and no candidate",
+                with(&|b| {
+                    b["candidates"] = json!([]);
+                    b["promptFeedback"] = json!({"blockReason":7});
+                }),
+            ),
+            (
+                "no finishReason",
+                with(&|b| {
+                    b["candidates"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("finishReason");
+                }),
+            ),
+            (
+                "finishReason null",
+                with(&|b| b["candidates"][0]["finishReason"] = Value::Null),
+            ),
+            (
+                "finishReason a number",
+                with(&|b| b["candidates"][0]["finishReason"] = json!(1)),
+            ),
+            (
+                "a normal stop with no content",
+                with(&|b| {
+                    b["candidates"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("content");
+                }),
+            ),
+            (
+                "a normal stop with no parts",
+                with(&|b| b["candidates"][0]["content"] = json!({"role":"model"})),
+            ),
+            (
+                "content a string",
+                with(&|b| b["candidates"][0]["content"] = json!("hello")),
+            ),
+            (
+                "parts an object",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!({"text":"hello"})),
+            ),
+            (
+                "parts a string",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!("hello")),
+            ),
+            (
+                "part not an object",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!(["hello"])),
+            ),
+            (
+                "text null",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!([{"text":null}])),
+            ),
+            (
+                "text a number",
+                with(&|b| b["candidates"][0]["content"]["parts"] = json!([{"text":7}])),
+            ),
+            (
+                "a good part then a bad one",
+                with(&|b| {
+                    b["candidates"][0]["content"]["parts"] = json!([{"text":"ok"},{"text":false}])
+                }),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_200_that_is_not_json_or_not_an_object_is_invalid_never_an_empty_answer_and_is_charged_the_worst_case(
+    ) {
+        for (what, body) in not_an_object() {
+            let s = MockServer::start().await;
+            serve_raw(&s, CHAT, 200, body.clone()).await;
+            serve_raw(&s, EMBED, 200, body).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+            assert_eq!(
+                (ledger.spent(), ledger.available()),
+                (worst_for_hi(), 10_000_000 - worst_for_hi()),
+                "{what}: it was answered, so it may have been billed"
+            );
+            let ledger = Arc::new(Ledger::new(10_000_000));
+            let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                a.call(&embed_req(&["a"])).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what} embed"
+            );
+            assert!(
+                ledger.spent() > 0,
+                "{what} embed: charged as possibly billed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_200_of_the_wrong_shape_is_invalid_and_settled_from_its_usage_when_it_has_one() {
+        let from_usage = PRICING.cost(&Usage {
+            input_tokens: 3,
+            output_tokens: 2,
+            ..Usage::default()
+        });
+        assert!(from_usage < worst_for_hi(), "premise: the usage is cheaper");
+        for (what, body) in wrong_shape() {
+            // the charge follows the usage the reply reports (if complete), exactly as for a good reply
+            let reports_usage = body["usageMetadata"]["promptTokenCount"].is_u64();
+            let s = MockServer::start().await;
+            serve(&s, 200, body).await;
+            let (a, ledger) = adapter(&s, 10_000_000);
+            assert_eq!(
+                a.call(&text("hi")).await.unwrap_err(),
+                ProviderError::InvalidResponse,
+                "{what}"
+            );
+            assert_eq!(
+                ledger.spent(),
+                if reports_usage {
+                    from_usage
+                } else {
+                    worst_for_hi()
+                },
+                "{what}"
+            );
+        }
+        // a usage that is not well typed is not trusted: the worst case
+        let mut b = ok("STOP", "x");
+        b["candidates"] = Value::Null;
+        b["usageMetadata"] = json!({"promptTokenCount":"3","candidatesTokenCount":2});
+        let s = MockServer::start().await;
+        serve(&s, 200, b).await;
+        let (a, ledger) = adapter(&s, 10_000_000);
+        assert_eq!(
+            a.call(&text("hi")).await.unwrap_err(),
+            ProviderError::InvalidResponse
+        );
+        assert_eq!(ledger.spent(), worst_for_hi());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_200_is_not_final_in_a_chain_but_does_not_become_an_answer() {
+        let s = MockServer::start().await;
+        serve_raw(&s, CHAT, 200, "not json".into()).await;
+        let (a, _) = adapter(&s, 10_000_000);
+        let next = ScriptedProvider::new("claude", Locality::Saas, &[RequestKind::TextGeneration]);
+        let chain: Vec<Arc<dyn ProviderAdapter>> = vec![Arc::new(a), next.clone()];
+        let policy = Policy {
+            version: 1,
+            rules: vec![Rule::allow("all", ProviderMatch::Any, &[])],
+        };
+        let label = Label::new(
+            SourceKind::HouseholdFile,
+            &["notes"],
+            &[Subject::person("a", AgeBand::Adult)],
+        );
+        let (reply, _) = run_chain(
+            &chain,
+            &policy,
+            &label,
+            &text("q"),
+            &ChainConfig::new(Purpose::Answer, 2),
+            &VecSink::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next.calls(),
+            1,
+            "the bad reply was an error, so the chain went on"
+        );
+        assert!(matches!(reply.output, Output::Text(_)));
+    }
+
+    /// Every legitimate reply shape still parses: nothing above is stricter than the documented reply.
+    #[tokio::test]
+    async fn the_legitimate_reply_shapes_still_succeed() {
+        let cand = |c: Value| json!({"candidates":[c],"usageMetadata":{}});
+        let cases: Vec<(&str, Value, &str, FinishReason)> = vec![
+            ("STOP", ok("STOP", "hello"), "hello", FinishReason::Stop),
+            (
+                "MAX_TOKENS",
+                ok("MAX_TOKENS", "cut"),
+                "cut",
+                FinishReason::Length,
+            ),
+            (
+                "SAFETY with text",
+                ok("SAFETY", "x"),
+                "x",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "SAFETY with empty text",
+                ok("SAFETY", ""),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "SAFETY with no content at all (Gemini omits it)",
+                cand(json!({"finishReason":"SAFETY","index":0})),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "RECITATION with an empty content object",
+                cand(json!({"content":{"role":"model"},"finishReason":"RECITATION"})),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "MAX_TOKENS spent on thinking: content without parts",
+                cand(json!({"content":{"role":"model"},"finishReason":"MAX_TOKENS"})),
+                "",
+                FinishReason::Length,
+            ),
+            (
+                "a function call and no text",
+                cand(
+                    json!({"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]},"finishReason":"STOP"}),
+                ),
+                "",
+                FinishReason::ToolCalls,
+            ),
+            (
+                "thought parts, text parts and a part of another kind",
+                cand(
+                    json!({"content":{"parts":[{"text":"hm","thought":true},{"text":"a"},{"inlineData":{"mimeType":"x","data":"y"}},{"text":"b"}]},"finishReason":"STOP"}),
+                ),
+                "ab",
+                FinishReason::Stop,
+            ),
+            (
+                "the prompt was blocked: no candidates at all",
+                json!({"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":5}}),
+                "",
+                FinishReason::ContentFilter,
+            ),
+            (
+                "the prompt was blocked: an empty candidates array",
+                json!({"candidates":[],"promptFeedback":{"blockReason":"OTHER"}}),
+                "",
+                FinishReason::ContentFilter,
+            ),
+        ];
+        for (what, body, want_text, want_finish) in cases {
+            let s = MockServer::start().await;
+            serve(&s, 200, body).await;
+            let (a, _) = adapter(&s, 10_000_000);
+            let r = a
+                .call(&text("hi"))
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(
+                (out(&r), r.finish),
+                (want_text.to_string(), want_finish),
+                "{what}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------ embeddings
+
+    async fn embed_with(reply: &str) -> (Result<ProviderReply, ProviderError>, Arc<Ledger>) {
+        embed_with_n(reply, false, &["a"]).await
+    }
+    async fn embed_with_n(
+        reply: &str,
+        normalize: bool,
+        inputs: &[&str],
+    ) -> (Result<ProviderReply, ProviderError>, Arc<Ledger>) {
+        let s = MockServer::start().await;
+        serve_raw(&s, EMBED, 200, reply.to_string()).await;
+        let ledger = Arc::new(Ledger::new(10_000_000));
+        let a = gemini_with(&s, &ledger, PRICING, Duration::from_secs(5)).unwrap();
+        let mut r = embed_req(inputs);
+        if let Request::Embedding(p) = &mut r {
+            p.normalize = normalize;
+        }
+        (a.call(&r).await, ledger)
+    }
+    fn vectors_of(r: ProviderReply) -> Vec<Vec<f32>> {
+        match r.output {
+            Output::Embeddings(e) => e.vectors,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_embedding_reply_is_invalid_never_a_short_vector() {
+        let cases = [
+            ("empty object", r#"{}"#),
+            ("embeddings not an array", r#"{"embeddings":{}}"#),
+            ("embeddings null", r#"{"embeddings":null}"#),
+            ("no values", r#"{"embeddings":[{"x":1}]}"#),
+            ("values a string", r#"{"embeddings":[{"values":"1,2"}]}"#),
+            ("values null", r#"{"embeddings":[{"values":null}]}"#),
+            (
+                "a string element",
+                r#"{"embeddings":[{"values":[1.0,"2"]}]}"#,
+            ),
+            (
+                "a null element",
+                r#"{"embeddings":[{"values":[1.0,null]}]}"#,
+            ),
+            (
+                "a bool element",
+                r#"{"embeddings":[{"values":[1.0,true]}]}"#,
+            ),
+            (
+                "a nested element",
+                r#"{"embeddings":[{"values":[1.0,[2.0]]}]}"#,
+            ),
+            // finite as an f64, infinity as an f32
+            ("f32 overflow", r#"{"embeddings":[{"values":[1.0,1e308]}]}"#),
+            ("empty vector", r#"{"embeddings":[{"values":[]}]}"#),
+            ("wrong count", r#"{"embeddings":[]}"#),
+            ("truncated", r#"{"embeddings":[{"values":[1.0,"#),
+            ("not json", "hello"),
+        ];
+        for (what, body) in cases {
+            let (r, ledger) = embed_with(body).await;
+            assert_eq!(r.unwrap_err(), ProviderError::InvalidResponse, "{what}");
+            assert!(
+                ledger.spent() > 0,
+                "{what}: the reply was answered, so it is charged"
+            );
+        }
+        // one bad vector in a batch spoils the batch
+        let (r, _) = embed_with_n(
+            r#"{"embeddings":[{"values":[1.0]},{"values":[1.0,"x"]}]}"#,
+            false,
+            &["a", "b"],
+        )
+        .await;
+        assert_eq!(r.unwrap_err(), ProviderError::InvalidResponse);
+        // a good one still passes, exactly
+        let (r, _) = embed_with(r#"{"embeddings":[{"values":[0.5,-2.0,0.0]}]}"#).await;
+        assert_eq!(vectors_of(r.unwrap()), vec![vec![0.5, -2.0, 0.0]]);
+    }
+
+    /// The sum of squares of `[1e20, 2e20, 3.0]` overflows an `f32` (1e40 > 3.4e38), which used to give an all-zero vector as a success.
+    #[tokio::test]
+    async fn normalising_large_components_is_correct_not_all_zeros() {
+        let (r, _) = embed_with_n(
+            r#"{"embeddings":[{"values":[1e20,2e20,3.0]}]}"#,
+            true,
+            &["a"],
+        )
+        .await;
+        let v = vectors_of(r.unwrap()).remove(0);
+        let norm = (1e40f64 + 4e40 + 9.0).sqrt();
+        let want = [1e20 / norm, 2e20 / norm, 3.0 / norm];
+        for (got, want) in v.iter().zip(want) {
+            assert!(
+                (f64::from(*got) - want).abs() <= want * 1e-6,
+                "{v:?} vs {want:?}"
+            );
+        }
+        // small components used to underflow the f32 sum to zero and be returned unscaled
+        let (r, _) =
+            embed_with_n(r#"{"embeddings":[{"values":[1e-30,1e-30]}]}"#, true, &["a"]).await;
+        let v = vectors_of(r.unwrap()).remove(0);
+        assert!(
+            v.iter()
+                .all(|x| (x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6),
+            "{v:?}"
+        );
+        // a genuinely zero vector stays zero
+        let (r, _) = embed_with_n(r#"{"embeddings":[{"values":[0.0,0.0]}]}"#, true, &["a"]).await;
+        assert_eq!(vectors_of(r.unwrap()), vec![vec![0.0, 0.0]]);
     }
 }
