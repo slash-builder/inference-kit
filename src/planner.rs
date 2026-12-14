@@ -13,6 +13,10 @@
 //! 6. **health** (an open circuit breaker; a half-open one is kept as a last-resort trial);
 //! 7. **budget** (the estimated worst-case cost against what is left).
 //!
+//! Every filter that asks where content goes (2, 3 and 5, and the locality a hop is ranked and audited by) uses the provider's
+//! *effective* locality ([`effective_info`]), the same one [`run_chain_recorded`] decides by: a Device or Home server serving a model it
+//! only proxies to a remote service (an Ollama `:cloud` model) is a third party here, whatever its adapter declared.
+//!
 //! The survivors are then ordered by the [`Preference`]: by default **local first** (device, then household, then third party: the kit's
 //! "never cloud-first" default), then measured quality (the lower bound of a Wilson interval, used only once a provider has enough
 //! samples; otherwise its declared prior), then cheaper, then provider id. The last key makes the result **deterministic**, so the same
@@ -30,7 +34,7 @@ use crate::error::AiKitError;
 use crate::modality::{Request, RequestKind};
 use crate::model_card::ModelCard;
 use crate::provider::{
-    run_chain_recorded, ChainConfig, ProviderAdapter, ProviderError, ProviderReply,
+    effective_info, run_chain_recorded, ChainConfig, ProviderAdapter, ProviderError, ProviderReply,
 };
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex};
@@ -96,11 +100,18 @@ impl Default for CircuitBreaker {
     }
 }
 
-/// Does this error say something about the provider's health? (A too-long prompt or an exhausted budget is about the request, not the provider.)
+/// Does this error say something about the provider's health? (A too-long prompt or an exhausted budget is about the request, not the
+/// provider. Nor is a refusal made before sending, [`ProviderError::EgressRefused`]: the adapter would not send this request, which says
+/// nothing about whether it can serve the requests it does send, such as a local chat model beside a refused `:cloud` embedding model.)
 pub fn counts_against_health(e: &ProviderError) -> bool {
+    class_counts_against_health(e.class())
+}
+
+/// [`counts_against_health`] for the error class an audit record carries ([`ProviderError::class`]); the one list both go by.
+fn class_counts_against_health(class: &str) -> bool {
     !matches!(
-        e,
-        ProviderError::ContextOverflow | ProviderError::BudgetExceeded
+        class,
+        "context_overflow" | "budget_exceeded" | "egress_refused"
     )
 }
 
@@ -325,7 +336,10 @@ impl ProviderSet {
         let mut survivors: Vec<(&Entry, Hop)> = Vec::new();
 
         for e in &self.entries {
-            let info = e.adapter.info();
+            // the provider as the egress policy sees it for the model it serves: the same helper the executor uses, so a Device adapter
+            // serving a remote-proxied (`:cloud`) model is third party here too
+            let info = effective_info(e.adapter.as_ref());
+            let declared = e.adapter.info().locality;
             let (pid, mid) = (info.provider_id.clone(), e.card.model_id.clone());
             let mut reject = |filter: Filter, reason: String| {
                 rejected.push(Rejection {
@@ -359,15 +373,20 @@ impl ProviderSet {
             }
             // 2. local only
             if pr.local_only && info.locality.leaves_home() {
-                reject(
-                    Filter::LocalOnly,
-                    "the request must stay on this device".into(),
-                );
+                let reason = if info.locality == declared {
+                    "the request must stay on this device".to_string()
+                } else {
+                    format!(
+                        "the request must stay on this device, and its model `{}` is one its server only proxies to a remote service",
+                        e.adapter.model_id()
+                    )
+                };
+                reject(Filter::LocalOnly, reason);
                 continue;
             }
             // 3. egress: BEFORE anything else about the provider is looked at
             let mut needs_consent = false;
-            match policy.decide(pr.label, info, pr.purpose, pr.kind, pr.now) {
+            match policy.decide(pr.label, &info, pr.purpose, pr.kind, pr.now) {
                 Verdict::Allow { .. } => {}
                 Verdict::Deny { reason, .. } => {
                     reject(Filter::Egress, format!("egress denied ({reason:?})"));
@@ -490,7 +509,7 @@ impl ProviderSet {
     ) -> Vec<Attempt> {
         let mut out = Vec::new();
         let mut push = |e: &Entry, outcome: Outcome, rules: Vec<(String, u32)>| {
-            let info = e.adapter.info();
+            let info = effective_info(e.adapter.as_ref());
             out.push(Attempt {
                 n: 0,
                 provider_id: info.provider_id.clone(),
@@ -511,7 +530,13 @@ impl ProviderSet {
             else {
                 continue;
             };
-            match policy.decide(pr.label, e.adapter.info(), pr.purpose, kind, pr.now) {
+            match policy.decide(
+                pr.label,
+                &effective_info(e.adapter.as_ref()),
+                pr.purpose,
+                kind,
+                pr.now,
+            ) {
                 Verdict::Deny { reason, rules } => {
                     let outcome = match reason {
                         DenyReason::RuleDenies => Outcome::DeniedPolicy,
@@ -594,7 +619,7 @@ impl ProviderSet {
                     let about_provider = a
                         .error_class
                         .as_deref()
-                        .is_none_or(|c| c != "context_overflow" && c != "budget_exceeded");
+                        .is_none_or(class_counts_against_health);
                     if about_provider {
                         if let Ok(mut b) = e.breaker.lock() {
                             b.record_failure(pr.now);
@@ -649,10 +674,13 @@ fn no_runnable_error(plan: &Plan, kind: RequestKind, fallback: AiKitError) -> Ai
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egress::{AgeBand, ProviderMatch, Rule, SourceKind, Subject, VecSink};
+    use crate::egress::{AgeBand, ProviderInfo, ProviderMatch, Rule, SourceKind, Subject, VecSink};
+    use crate::modality::Output;
     use crate::model_card::{Cap, CardSource};
     use crate::provider::{FinishReason, ScriptedProvider};
-    use crate::types::InferenceParams;
+    use crate::types::{InferenceParams, InferenceResponse};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
     const TEXT: RequestKind = RequestKind::TextGeneration;
 
@@ -1201,5 +1229,262 @@ mod tests {
             1,
             "a context overflow is about the request, not the provider"
         );
+    }
+
+    // ----------------------------------------------------------------------------------- the effective locality (issue 34)
+
+    /// An adapter written for the test: it declares what it is told, serves one model id, and (when asked) refuses embedding requests
+    /// before sending, the way an adapter does when its embedding model is one its server only proxies to a remote service.
+    #[derive(Debug)]
+    struct TestAdapter {
+        info: ProviderInfo,
+        model: String,
+        refuse_embeddings: bool,
+        calls: AtomicU32,
+    }
+
+    impl TestAdapter {
+        fn new(id: &str, declared: Locality, model: &str, kinds: &[RequestKind]) -> Arc<Self> {
+            Arc::new(Self {
+                info: ProviderInfo {
+                    provider_id: id.into(),
+                    locality: declared,
+                    kinds: kinds.to_vec(),
+                },
+                model: model.into(),
+                refuse_embeddings: false,
+                calls: AtomicU32::new(0),
+            })
+        }
+        fn refusing_embeddings(id: &str, chat_model: &str) -> Arc<Self> {
+            Arc::new(Self {
+                info: ProviderInfo {
+                    provider_id: id.into(),
+                    locality: Locality::Device,
+                    kinds: vec![TEXT, RequestKind::Embedding],
+                },
+                model: chat_model.into(),
+                refuse_embeddings: true,
+                calls: AtomicU32::new(0),
+            })
+        }
+        fn calls(&self) -> u32 {
+            self.calls.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for TestAdapter {
+        fn info(&self) -> &ProviderInfo {
+            &self.info
+        }
+        fn model_id(&self) -> &str {
+            &self.model
+        }
+        async fn call(&self, req: &Request) -> Result<ProviderReply, ProviderError> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.refuse_embeddings && req.kind() == RequestKind::Embedding {
+                return Err(ProviderError::EgressRefused);
+            }
+            Ok(ProviderReply {
+                output: Output::Text(InferenceResponse {
+                    completion: "ok".into(),
+                    total_tokens: 2,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    inference_ms: 1,
+                    model_version: self.model.clone(),
+                    quantization: "n/a".into(),
+                    session_id: Default::default(),
+                    request_id: "test".into(),
+                }),
+                finish: FinishReason::Stop,
+                model_served: self.model.clone(),
+                bytes_sent: req.payload_bytes() as u64,
+                bytes_received: 2,
+            })
+        }
+    }
+
+    const ALIAS: &str = "kimi-alias:cloud";
+
+    /// A set holding one adapter that declares Device but serves a model its server only proxies to a remote service.
+    fn proxied_set() -> (ProviderSet, Arc<TestAdapter>) {
+        let a = TestAdapter::new("ollama", Locality::Device, ALIAS, &[TEXT]);
+        let mut set = ProviderSet::new();
+        set.add(Entry::new(a.clone(), card("ollama", ALIAS, Some(8000))));
+        (set, a)
+    }
+    fn allow_ollama() -> Policy {
+        Policy {
+            version: 1,
+            rules: vec![Rule::allow(
+                "ollama",
+                ProviderMatch::Id("ollama".into()),
+                &[],
+            )],
+        }
+    }
+
+    #[test]
+    fn local_only_excludes_a_device_adapter_serving_a_cloud_proxied_model_with_a_named_reason() {
+        let (set, _) = proxied_set();
+        let l = label();
+        let mut p = pr(&l);
+        p.local_only = true;
+        // a policy that allows the provider id does not make the content stay on the device
+        let plan = set.plan(&p, &allow_ollama());
+        assert!(plan.hops.is_empty(), "{plan:?}");
+        assert_eq!(plan.rejected.len(), 1);
+        assert_eq!(plan.rejected[0].filter, Filter::LocalOnly);
+        assert!(
+            plan.rejected[0].reason.contains(ALIAS),
+            "the reason names the model that leaves the home: {}",
+            plan.rejected[0].reason
+        );
+    }
+
+    #[test]
+    fn a_normal_plan_treats_that_adapter_as_saas_in_egress_residency_and_the_hop() {
+        let (set, _) = proxied_set();
+        let l = label();
+        // the hop is third party, so it is ranked and reported as such
+        let plan = set.plan(&pr(&l), &allow_ollama());
+        assert_eq!(plan.hops.len(), 1);
+        assert_eq!(plan.hops[0].locality, Locality::Saas);
+        // egress: a local adapter needs no rule, a third party does
+        let plan = set.plan(&pr(&l), &Policy::default());
+        assert!(plan.hops.is_empty(), "{plan:?}");
+        assert_eq!(plan.rejected[0].filter, Filter::Egress);
+        // residency: an unknown region is not an allowed one once content leaves the home
+        let mut p = pr(&l);
+        p.allowed_regions = Some(vec!["eu".into()]);
+        let plan = set.plan(&p, &allow_ollama());
+        assert!(plan.hops.is_empty(), "{plan:?}");
+        assert_eq!(plan.rejected[0].filter, Filter::Residency);
+        // the same adapter on a model that stays local is untouched by all of this
+        let local = TestAdapter::new("ollama", Locality::Device, "llama3.2:3b", &[TEXT]);
+        let mut set = ProviderSet::new();
+        set.add(Entry::new(local, card("ollama", "llama3.2:3b", Some(8000))));
+        let mut p = pr(&l);
+        p.local_only = true;
+        p.allowed_regions = Some(vec!["eu".into()]);
+        let plan = set.plan(&p, &Policy::default());
+        assert_eq!(plan.hops.len(), 1);
+        assert_eq!(plan.hops[0].locality, Locality::Device);
+    }
+
+    #[tokio::test]
+    async fn the_planners_denial_and_the_chains_audit_both_record_that_adapter_as_saas() {
+        let l = label();
+        // refused by the planner under the default policy: the audit says third party and that nothing was sent
+        let (set, a) = proxied_set();
+        let sink = VecSink::default();
+        let (result, record, _) = set.run(&pr(&l), &req(), &Policy::default(), &sink).await;
+        assert!(matches!(result, Err(AiKitError::RequiresShareable { .. })));
+        assert_eq!(a.calls(), 0);
+        assert_eq!(record.attempts.len(), 1);
+        assert_eq!(record.attempts[0].locality, Locality::Saas);
+        assert_eq!(record.attempts[0].bytes_sent, 0);
+        assert!(record.is_worth_keeping());
+        // allowed by an explicit rule: planned, sent and audited as the same locality the plan reported
+        let (result, record, plan) = set.run(&pr(&l), &req(), &allow_ollama(), &sink).await;
+        assert!(result.is_ok());
+        assert_eq!(a.calls(), 1);
+        assert_eq!(plan.hops[0].locality, record.attempts[0].locality);
+        assert_eq!(record.attempts[0].locality, Locality::Saas);
+    }
+
+    #[test]
+    fn the_planner_and_the_executor_see_the_same_locality_for_every_declared_and_model_pair() {
+        for declared in [
+            Locality::Unspecified,
+            Locality::Device,
+            Locality::Home,
+            Locality::Saas,
+        ] {
+            for model in ["llama3.2:3b", ALIAS, "gpt-oss:120b-cloud", "x:CLOUD"] {
+                let a = TestAdapter::new("p", declared, model, &[TEXT]);
+                let mut set = ProviderSet::new();
+                set.add(Entry::new(a.clone(), card("p", model, Some(8000))));
+                let l = label();
+                let planned = set.plan(&pr(&l), &allow_all());
+                assert_eq!(
+                    planned.hops[0].locality,
+                    effective_info(a.as_ref()).locality,
+                    "{declared:?} {model}"
+                );
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------------------------- refused hops (issue 34)
+
+    #[test]
+    fn a_refusal_before_sending_does_not_count_against_health() {
+        assert!(!counts_against_health(&ProviderError::EgressRefused));
+        assert!(!class_counts_against_health(
+            ProviderError::EgressRefused.class()
+        ));
+        // every other class is decided the same by the error and by the class an audit record carries
+        for e in [
+            ProviderError::Auth,
+            ProviderError::Overloaded,
+            ProviderError::Timeout,
+            ProviderError::ContextOverflow,
+            ProviderError::BudgetExceeded,
+            ProviderError::EgressRefused,
+            ProviderError::Other,
+        ] {
+            assert_eq!(
+                counts_against_health(&e),
+                class_counts_against_health(e.class()),
+                "{e:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_refused_embeddings_do_not_open_the_breaker_and_block_local_chat() {
+        let a = TestAdapter::refusing_embeddings("ollama", "llama3.2:3b");
+        let mut set = ProviderSet::new();
+        set.add(Entry::new(
+            a.clone(),
+            ModelCard {
+                kinds: vec![TEXT, RequestKind::Embedding],
+                ..card("ollama", "llama3.2:3b", Some(8000))
+            },
+        ));
+        let l = label();
+        let embed = Request::Embedding(crate::modality::EmbeddingParams {
+            model_id: "embed:cloud".into(),
+            inputs: vec!["some household note".into()],
+            normalize: true,
+            session_id: None,
+            request_id: None,
+        });
+        let sink = VecSink::default();
+        // well past the breaker's threshold (3)
+        for _ in 0..6 {
+            let p = PlanRequest::new(RequestKind::Embedding, &l, Purpose::Answer, 1000);
+            let (result, record, _) = set.run(&p, &embed, &Policy::default(), &sink).await;
+            assert!(result.is_err());
+            assert_eq!(
+                record.attempts[0].error_class.as_deref(),
+                Some("egress_refused")
+            );
+            assert_eq!(record.attempts[0].bytes_sent, 0, "nothing was sent");
+        }
+        assert_eq!(a.calls(), 6);
+        assert_eq!(
+            *set.entries[0].scorecard.lock().unwrap(),
+            Scorecard::default(),
+            "a refusal is not a failed answer either"
+        );
+        // local chat on the same adapter is still planned and served
+        let plan = set.plan(&pr(&l), &Policy::default());
+        assert_eq!(ids(&plan), vec!["ollama"], "{:?}", plan.rejected);
+        let (result, _, _) = set.run(&pr(&l), &req(), &Policy::default(), &sink).await;
+        assert!(result.is_ok());
     }
 }
