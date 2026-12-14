@@ -53,101 +53,10 @@ impl fmt::Display for ConfigError {
 }
 impl std::error::Error for ConfigError {}
 
-/// Parse the base URL **once**, with the parser that connects (WHATWG, via `reqwest::Url`). Everything after this reads the parsed `Url`:
-/// the locality check, the shape check and every request URL. A hand-written splitter disagrees with the connecting parser on `#`, `?`
-/// and `\\`, and a disagreement is a way to make a remote host pass as loopback; so is parsing the string a second time when a request
-/// is built.
-#[cfg(any(
-    feature = "provider-anthropic",
-    feature = "provider-openai-compat",
-    feature = "provider-gemini"
-))]
-pub(crate) fn parse_base(base_url: &str) -> Result<reqwest::Url, ConfigError> {
-    reqwest::Url::parse(base_url).map_err(|_| ConfigError::BadUrl)
-}
-
-/// The host of a parsed base URL, lower-cased, with no brackets around an IPv6 literal. The parser has already normalised numeric hosts
-/// (`127.1`, `2130706433`, `0x7f.1`) to dotted-quad form, decoded percent-escapes and mapped IDN names to their ASCII form.
-#[cfg(any(
-    feature = "provider-anthropic",
-    feature = "provider-openai-compat",
-    feature = "provider-gemini"
-))]
-pub(crate) fn host_of(u: &reqwest::Url) -> Result<String, ConfigError> {
-    let host = u.host_str().ok_or(ConfigError::BadUrl)?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    Ok(host.to_ascii_lowercase())
-}
-
-/// Only http(s), and no user-info, query or fragment: none has a use in a base URL, and each is a way to confuse a reader of the URL about
-/// where the request goes.
-#[cfg(any(
-    feature = "provider-anthropic",
-    feature = "provider-openai-compat",
-    feature = "provider-gemini"
-))]
-pub(crate) fn check_shape(u: &reqwest::Url) -> Result<(), ConfigError> {
-    let plain = matches!(u.scheme(), "http" | "https")
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.query().is_none()
-        && u.fragment().is_none();
-    if plain {
-        Ok(())
-    } else {
-        Err(ConfigError::BadUrl)
+impl From<crate::remote_url::BadUrl> for ConfigError {
+    fn from(_: crate::remote_url::BadUrl) -> Self {
+        ConfigError::BadUrl
     }
-}
-
-/// A provider that leaves the home ([`Locality::leaves_home`](crate::egress::Locality::leaves_home): `Saas` and `Unspecified`) must
-/// use **https**: its credential and the content cross networks nobody in the house controls, and plain http hands both to anyone on
-/// the path. Refused with [`ConfigError::BadUrl`] when the adapter is built.
-///
-/// **The one exception** is a host written as a **loopback IP literal** (`127.0.0.1`, any `127.0.0.0/8` address, `[::1]`): the bytes
-/// never leave this machine, so http there exposes nothing on a network. It keeps the mock-server tests and a local gateway that
-/// terminates TLS itself working. A loopback **name** (`localhost`) is not excepted: what it resolves to is not visible in the URL.
-/// An IPv4-mapped IPv6 address (`[::ffff:127.0.0.1]`) is not excepted either (fail closed; write `127.0.0.1`). A `Device` or `Home`
-/// provider may use either scheme.
-#[cfg(any(
-    feature = "provider-anthropic",
-    feature = "provider-openai-compat",
-    feature = "provider-gemini"
-))]
-pub(crate) fn check_remote_scheme(
-    u: &reqwest::Url,
-    locality: crate::egress::Locality,
-) -> Result<(), ConfigError> {
-    if !locality.leaves_home() || u.scheme() == "https" {
-        return Ok(());
-    }
-    let loopback_literal = host_of(u)?
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
-    if u.scheme() == "http" && loopback_literal {
-        Ok(())
-    } else {
-        Err(ConfigError::BadUrl)
-    }
-}
-
-/// The checked base URL of a provider that always leaves the home (Anthropic, Gemini): parsed once ([`parse_base`]), shaped
-/// ([`check_shape`]) and `https` unless the host is a loopback IP literal ([`check_remote_scheme`]).
-#[cfg(any(feature = "provider-anthropic", feature = "provider-gemini"))]
-pub(crate) fn remote_base(base_url: &str) -> Result<reqwest::Url, ConfigError> {
-    let base = parse_base(base_url)?;
-    check_shape(&base)?;
-    check_remote_scheme(&base, crate::egress::Locality::Saas)?;
-    Ok(base)
-}
-
-/// An endpoint URL for a remote adapter: the path appended to the base URL **as it was parsed and checked** (its serialisation, so the
-/// scheme, host and port are the ones the check saw), never to the raw configured string.
-#[cfg(any(feature = "provider-anthropic", feature = "provider-gemini"))]
-pub(crate) fn endpoint(base: &reqwest::Url, path: &str) -> String {
-    format!("{}{}", base.as_str().trim_end_matches('/'), path)
 }
 
 /// The spend guard a SaaS adapter must carry.
