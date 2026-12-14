@@ -17,7 +17,7 @@
 //!   `credentials` segment (`credentials`, `credentials.wifi`, `credentials/api`, `credentials:x`, `credentials-`, `wifi/credentials`,
 //!   `/credentials`) in any spelling of case or edge whitespace. Not covered, because the class vocabulary has no such name: `credential`, `secrets`.
 //! - **One canonical name.** Every comparison of a class name, a person's subject id or a provider id (the label against the rules,
-//!   a rule against a label, the credentials check) is made on one canonical form, built by [`canonical_name`] inside
+//!   a rule against a label, the credentials check) is made on one canonical form, built by `canonical_name` inside
 //!   [`Policy::decide`], the single place a label meets the rules (so labels and rules that were deserialised or built by hand are
 //!   covered too, not only those made by the constructors). The form is: ASCII whitespace trimmed at both ends, ASCII letters
 //!   lower-cased, and the rest must be ASCII letters, digits or `_ - . : /`. A name outside that charset (inner whitespace, control,

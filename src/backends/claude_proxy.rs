@@ -83,7 +83,7 @@ pub struct ClaudeProxyConfig {
     pub api_key: String,
 
     /// Override for the Anthropic API base URL. `None` uses
-    /// [`DEFAULT_BASE_URL`]. Exists so tests (and any future self-hosted
+    /// `DEFAULT_BASE_URL` (`https://api.anthropic.com`). Exists so tests (and any future self-hosted
     /// proxy in front of Anthropic) can point this at something other than
     /// the real Anthropic API.
     pub base_url: Option<String>,

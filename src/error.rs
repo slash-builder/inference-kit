@@ -3,7 +3,7 @@
 //! # Design Notes
 //!
 //! AI Kit errors map cleanly to Hearth ErrorCode enum for protocol-level errors.
-//! See: https://github.com/slash-builder/message-kit/blob/main/proto/quickring/v1/message.proto
+//! See: <https://github.com/slash-builder/message-kit/blob/main/proto/quickring/v1/message.proto>
 
 use thiserror::Error;
 
