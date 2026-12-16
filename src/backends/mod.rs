@@ -6,10 +6,10 @@
 //!   prove. Runs on the CPU by
 //!   default; NVIDIA GPU is the opt-in `cuda` feature (see `README.md`'s
 //!   "GPU (CUDA) — POC").
-//! - [`claude_proxy::ClaudeProxyInferenceService`] (experimental, v0.2+
-//!   scope, feature-gated behind `claude-proxy`, off by default). See that
-//!   module's doc comment for the decision-memo #2/#9 open-ruling caveat
-//!   before using this beyond a dev POC.
+//! - [`claude_proxy::ClaudeProxyInferenceService`] (experimental,
+//!   feature-gated behind `claude-proxy`, off by default). See that
+//!   module's doc comment for the data-egress caveats before using this
+//!   beyond a dev POC.
 
 #[cfg(feature = "text")]
 pub mod candle;

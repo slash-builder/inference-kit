@@ -5,7 +5,6 @@ edition = "2021"
 rust-version = "1.89"
 description = "Local-first inference orchestration: a model registry, routing with a fail-closed privacy gate, egress control and a spend ledger, with optional Candle (CPU/CUDA) backends and cloud provider adapters"
 repository = "https://github.com/slash-builder/inference-kit"
-homepage = "https://github.com/slash-builder/inference-kit"
 documentation = "https://docs.rs/slashbuilder-inference-kit"
 license = "Apache-2.0"
 readme = "README.md"
@@ -44,13 +43,8 @@ serde-saphyr = "2.2"
 # Hashing (BLAKE3 for model integrity)
 blake3 = "1"
 
-# Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-
 # Error handling
 thiserror = "1.0"
-anyhow = "1.0"
 
 # ML framework (Candle primary, TFLite secondary).
 # Optional + feature-gated (see [features] below) so the default `cargo
@@ -75,19 +69,22 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 
 # Utility
 uuid = { version = "1.0", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-hex = "0.4"
-memmap2 = "0.9"  # For RO mmap of model weights
+# Used only by the Candle text backend and the Claude proxy (an RFC 3339 timestamp), so optional.
+chrono = { version = "0.4", optional = true, features = ["serde"] }
+# Read-only mmap of model weights, used only by the Candle backends.
+memmap2 = { version = "0.9", optional = true }
 
 [features]
 default = []
 # Real local inference via Candle (POC). Off by default: it pulls a real ML toolchain, and
-# anything beyond `cargo build` needs model weights (see `scripts/fetch-model.sh`).
+# anything beyond `cargo build` needs model weights (see `scripts/fetch-model.sh`). Toolchain: on x86-64 it
+# needs Rust 1.94 or newer (candle-core 0.11.1), which is above this crate's `rust-version`; on aarch64 Linux it
+# needs RUSTFLAGS="-C target-feature=+fp16" (gemm-f16 0.19.0). See the README.
 candle = ["text", "image", "embedding"]
 
 # The Candle backends are split by request kind so a build can leave kinds out (`candle` above is the umbrella, unchanged in
 # meaning). `candle-base` is the shared machinery (device choice, VRAM check, BLAKE3 file verification) and the Candle deps.
-candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:memmap2", "dep:chrono"]
 text = ["candle-base"]
 embedding = ["candle-base"]
 image = ["candle-base", "dep:png"]
@@ -103,7 +100,7 @@ cuda = ["candle", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cud
 # party, so it is off by default and, even compiled in, inert without an explicit
 # non-empty API key at construction time. See the `src/backends/claude_proxy.rs`
 # module doc.
-claude-proxy = ["dep:reqwest"]
+claude-proxy = ["dep:reqwest", "dep:chrono"]
 
 # The Claude Messages API as a ProviderAdapter (see src/providers/anthropic.rs). Off by default; tested against mock servers only.
 provider-anthropic = ["dep:reqwest"]
