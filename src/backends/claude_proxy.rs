@@ -12,9 +12,10 @@
 //! - Off by default: gated behind the `claude-proxy` feature, so the default build never touches it.
 //! - Inert even when compiled in: [`ClaudeProxyInferenceService::new`] fails fast on an empty `api_key`, so simply
 //!   enabling the feature does not cause any prompt to leave the device.
-//! - No audit-trail wiring here: an application that needs an audit record of what was sent must add it at the
-//!   integration layer. The egress policy and spend ledger in this crate (`egress`, `budget`, `router`) are the
-//!   supported way to gate and meter cloud calls.
+//! - **It bypasses the privacy gate, the egress policy, the spend ledger and the credential sources.** It takes the
+//!   API key as a plain string and sends whatever `infer()` is given, with no audit record. An application that needs
+//!   those controls must use the Anthropic provider adapter (`provider-anthropic`) through `EgressRouter` instead, or
+//!   add them itself around this service.
 //!
 //! # Known limitations (single-shot only, by design)
 //!

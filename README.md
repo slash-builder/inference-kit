@@ -2,7 +2,7 @@
 
 **Local-first inference orchestration: a model registry, routing with a fail-closed privacy gate, egress control and a spend ledger, with optional Candle backends and cloud provider adapters.**
 
-Inference Kit gives an application one inference API over local models and, only when you opt in, cloud providers. The default build is local-only and sends nothing anywhere. Models are immutable, hash-verified resources; every request that could leave the machine passes an explicit privacy gate first.
+Inference Kit gives an application one inference API over local models and, only when you opt in, cloud providers. The default build is local-only and sends nothing anywhere. Models are immutable, hash-verified resources. When you opt in to a cloud provider, the privacy gate, the egress policy and the spend ledger apply to calls made through `EgressRouter` (or `run_chain`); see "Cloud features and data egress" for what bypasses them.
 
 ## Package and library names
 
@@ -45,7 +45,7 @@ Version 0.2.0 is the first public release. The crate was developed privately und
 2. **No weights over the network at runtime**: the only download is the developer script `scripts/fetch-model.sh`.
 3. **Trait-based API**: callers see `InferenceService`, never a framework type.
 4. **KV cache isolation**: per session, never reused across callers.
-5. **Private by default**: content never reaches a cloud tier unless the caller marks it shareable.
+5. **Private by default** in the router: through `EgressRouter`, `HybridInferenceService` and `MultiHybridService`, content never reaches a cloud tier unless the caller marks it shareable.
 6. **Inference only**: no training, fine-tuning or backpropagation.
 
 ## Quick Start
@@ -274,12 +274,17 @@ assert_eq!(probe.verdict, ProbeVerdict::Fits);
 
 Four cargo features can send prompt text to a third party: `claude-proxy`, `provider-anthropic`, `provider-gemini` and
 `provider-openai-compat` (the last is local when pointed at Ollama or a llama.cpp server, and a cloud call when pointed at a SaaS gateway).
-All are off by default, each is inert without an explicit credential, and every call passes through the egress layer first:
+All are off by default and each is inert without an explicit credential. The controls below apply **when calls go through `EgressRouter` or `run_chain`** (the supported path). Two things **bypass** them:
+
+- **`ClaudeProxyInferenceService`** (`claude-proxy`) takes a raw API key string and has no privacy gate, no policy check, no spend ledger, no credential source and no audit record.
+- **Calling `ProviderAdapter::call` directly** on an adapter skips the policy and privacy checks (they run only inside `run_chain` and `EgressRouter`); the adapter's own ledger, credential source and size limits still apply.
+
+The controls:
 
 - **Privacy gate, fail closed.** A request is private unless the caller says it may be shared; private content never reaches a cloud tier.
 - **Egress policy** (`egress`): which provider may receive which class of content about whom, decided before anything is sent; the default policy allows nothing.
-- **Credentials** (`credentials`): the credential sources read a file with owner-only permissions (or a systemd credential), never the environment, argv or a config file. A `Secret` has no `Display` and a redacted `Debug`; errors carry the credential's name, never its content.
-- **Spend ledger** (`budget`): a reservation before each call, settled from the reply's usage, against a total budget and an optional rolling 24-hour cap. The ledger never reads a clock or the network. A call whose cost is unknown is charged at the worst case, never at zero.
+- **Credentials** (`credentials`): the credential sources used by the provider adapters read a file with owner-only permissions (or a systemd credential), never the environment, argv or a config file. (`ClaudeProxyInferenceService` is outside this: you hand it the key as a string, and the example below reads it from an environment variable.) A `Secret` has no `Display` and a redacted `Debug`; errors carry the credential's name, never its content.
+- **Spend ledger** (`budget`): held by each provider adapter built with a budget: a reservation before each call, settled from the reply's usage, against a total budget and an optional rolling 24-hour cap. The ledger never reads a clock or the network. A call whose cost is unknown is charged at the worst case, never at zero.
 - **Bounded replies.** Provider replies are read up to 1 MiB and a malformed reply is an error, never an empty answer.
 
 You still decide whether sending content to a given third party is acceptable for your application and your users; this crate gives you the controls, not the decision.
@@ -294,7 +299,7 @@ prompt text (not model weights) to a third-party cloud API is a data-egress
 decision for the application that enables it. See
 `src/backends/claude_proxy.rs`'s module doc for the full caveats.
 
-Even with the feature compiled in, this backend is inert without an
+This backend bypasses the privacy gate, the policy, the ledger and the credential sources (see above); for those controls use `provider-anthropic` through `EgressRouter`. Even with the feature compiled in, it is inert without an
 explicit API key — `ClaudeProxyInferenceService::new` fails fast on an empty
 key, so enabling the feature alone cannot send anything anywhere.
 

@@ -21,8 +21,8 @@ Open an issue first for substantial design changes: new public API surfaces, bre
 
 These are load-bearing and warrant an issue-first discussion:
 
-- **Private by default, fail closed.** A request is private unless the caller says it may be shared; private content never reaches a cloud tier, not first, not as an escalation and not as a fallback after a local error. An unknown value is refused, not allowed.
-- **Nothing leaves the machine unless it is opted in.** `default = []`; every cloud feature is off by default, inert without an explicit credential, and sits behind the egress policy and the spend ledger.
+- **Private by default, fail closed.** Through the router (`EgressRouter`, `HybridInferenceService`, `MultiHybridService`) a request is private unless the caller says it may be shared; private content never reaches a cloud tier, not first, not as an escalation and not as a fallback after a local error. An unknown value is refused, not allowed.
+- **Nothing leaves the machine unless it is opted in.** `default = []`; every cloud feature is off by default and inert without an explicit credential. The egress policy and the privacy gate apply through `EgressRouter` / `run_chain`; `ClaudeProxyInferenceService` and a direct `ProviderAdapter::call` bypass them, and a change must not make that bypass wider or hide it.
 - **No weights over the network at runtime.** The only download is the developer script `scripts/fetch-model.sh`; no backend fetches anything.
 - **Models are verified.** Every model file is BLAKE3-checked against its catalog entry on load, and the licence guard refuses a model that is not known to permit commercial use unless the caller opts in.
 - **Credentials are never in an error, a log line or a `Debug` output.**
