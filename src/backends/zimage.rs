@@ -28,7 +28,7 @@
 //! - Candle's attention here is the plain matmul-softmax form, so 1024x1024 uses a lot of activation memory.
 
 use crate::backends::common::{VerifiedFile, VerifiedMaps};
-use crate::error::{AiKitError, Result};
+use crate::error::{InferenceKitError, Result};
 use crate::modality::ImageGenParams;
 use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
 use candle_core::{DType, Device, Module, Tensor};
@@ -76,8 +76,8 @@ pub(crate) struct ZImagePipeline {
     dtype: DType,
 }
 
-fn internal(what: &str, e: impl std::fmt::Display) -> AiKitError {
-    AiKitError::Internal {
+fn internal(what: &str, e: impl std::fmt::Display) -> InferenceKitError {
+    InferenceKitError::Internal {
         reason: format!("z_image {what}: {e}"),
     }
 }
@@ -118,7 +118,7 @@ impl ZImagePipeline {
     /// Check the request against what this model can do (before any weight is read).
     pub(crate) fn validate(p: &ImageGenParams) -> Result<()> {
         if !p.width.is_multiple_of(16) || !p.height.is_multiple_of(16) {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: format!(
                     "Z-Image needs width and height that are multiples of 16 (got {}x{})",
                     p.width, p.height
@@ -1039,7 +1039,7 @@ mod tests {
         p.width = 520;
         assert!(matches!(
             ZImagePipeline::validate(&p),
-            Err(AiKitError::InvalidParams { .. })
+            Err(InferenceKitError::InvalidParams { .. })
         ));
         p.width = 512;
         assert!(ZImagePipeline::validate(&p).is_ok());

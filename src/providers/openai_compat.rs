@@ -4541,7 +4541,7 @@ mod tests {
             let s = answering(chat_ok("leaked", "stop")).await;
             let (r, recs) = run(local_for(&s, Locality::Device, model), Policy::default()).await;
             assert!(
-                matches!(r, Err(crate::AiKitError::RequiresShareable { .. })),
+                matches!(r, Err(crate::InferenceKitError::RequiresShareable { .. })),
                 "{model:?}: {r:?}"
             );
             assert_eq!(s.received_requests().await.unwrap().len(), 0, "{model:?}");
@@ -4579,7 +4579,7 @@ mod tests {
             .unwrap();
         let (r, _) = run(a, Policy::default()).await;
         assert!(
-            matches!(r, Err(crate::AiKitError::RequiresShareable { .. })),
+            matches!(r, Err(crate::InferenceKitError::RequiresShareable { .. })),
             "{r:?}"
         );
         assert_eq!(s.received_requests().await.unwrap().len(), 0);

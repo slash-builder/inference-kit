@@ -2,7 +2,7 @@
 //! (`backends::claude_proxy`), so they apply one rule and cannot drift apart. Crate-private; nothing here is public API.
 
 /// The base URL is not acceptable (see the checks below). Carries nothing: a URL may hold a credential, so it is never echoed. The provider
-/// adapters turn it into `BadUrl`; the Claude proxy backend into `AiKitError::InvalidParams`.
+/// adapters turn it into `BadUrl`; the Claude proxy backend into `InferenceKitError::InvalidParams`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BadUrl;
 

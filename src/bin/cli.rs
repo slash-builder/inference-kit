@@ -450,7 +450,7 @@ impl inference_kit::InferenceService for CommandCloud {
             .write_all(p.prompt.as_bytes())?;
         let out = child.wait_with_output()?;
         if !out.status.success() {
-            return Err(inference_kit::AiKitError::RemoteBackendError {
+            return Err(inference_kit::InferenceKitError::RemoteBackendError {
                 backend: "command".into(),
                 reason: format!("cloud command exited with {}", out.status),
             });
@@ -477,7 +477,7 @@ impl inference_kit::InferenceService for CommandCloud {
         Ok(())
     }
     async fn cache_stats(&self) -> inference_kit::Result<inference_kit::types::CacheStats> {
-        Err(inference_kit::AiKitError::Internal {
+        Err(inference_kit::InferenceKitError::Internal {
             reason: "n/a".into(),
         })
     }
@@ -820,7 +820,7 @@ async fn cmd_route_async(args: &[String]) -> ExitCode {
     let explain = args.iter().any(|a| a == "--explain");
     let policy = match flag_value(args, "--policy") {
         Some(f) => match std::fs::read_to_string(&f)
-            .map_err(inference_kit::AiKitError::from)
+            .map_err(inference_kit::InferenceKitError::from)
             .and_then(|s| RoutePolicy::from_yaml(&s))
         {
             Ok(p) => p,

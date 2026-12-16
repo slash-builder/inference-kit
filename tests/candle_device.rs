@@ -16,7 +16,7 @@
 #![cfg(feature = "candle")]
 
 use inference_kit::{
-    AiKitError, CandleInferenceService, DevicePreference, InferenceParams, InferenceService,
+    InferenceKitError, CandleInferenceService, DevicePreference, InferenceParams, InferenceService,
 };
 use std::io::Write;
 
@@ -90,7 +90,7 @@ async fn explicit_cuda_never_falls_back_to_cpu() {
     )
     .unwrap();
     match svc.load_model("dummy").await {
-        Err(AiKitError::ModelLoadFailed { reason, .. }) => {
+        Err(InferenceKitError::ModelLoadFailed { reason, .. }) => {
             assert!(reason.contains("CUDA"), "unhelpful reason: {reason}");
         }
         other => panic!("expected ModelLoadFailed, got {other:?}"),
@@ -111,7 +111,7 @@ async fn cuda_without_the_feature_says_how_to_fix_it() {
     )
     .unwrap();
     match svc.load_model("dummy").await {
-        Err(AiKitError::ModelLoadFailed { reason, .. }) => {
+        Err(InferenceKitError::ModelLoadFailed { reason, .. }) => {
             assert!(reason.contains("--features cuda"), "reason: {reason}")
         }
         other => panic!("expected ModelLoadFailed, got {other:?}"),
@@ -129,7 +129,7 @@ async fn auto_without_a_gpu_is_visible_not_hidden() {
     // It gets past device selection and fails reading the missing file: an Io error.
     assert!(matches!(
         svc.load_model("dummy").await,
-        Err(AiKitError::Io(_)) | Err(AiKitError::InferenceOom { .. })
+        Err(InferenceKitError::Io(_)) | Err(InferenceKitError::InferenceOom { .. })
     ));
 }
 
@@ -151,7 +151,7 @@ async fn vram_precheck_fails_hard_before_reading_the_file() {
     )
     .unwrap();
     match svc.load_model("dummy").await {
-        Err(AiKitError::InferenceOom {
+        Err(InferenceKitError::InferenceOom {
             required_mb,
             available_mb,
             ..

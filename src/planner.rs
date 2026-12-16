@@ -30,7 +30,7 @@ use crate::egress::{
     Attempt, AuditSink, DenyReason, EgressRecord, Label, Locality, Outcome, Policy, Purpose,
     Verdict,
 };
-use crate::error::AiKitError;
+use crate::error::InferenceKitError;
 use crate::modality::{Request, RequestKind};
 use crate::model_card::ModelCard;
 use crate::provider::{
@@ -566,7 +566,7 @@ impl ProviderSet {
         req: &Request,
         policy: &Policy,
         sink: &dyn AuditSink,
-    ) -> (Result<ProviderReply, AiKitError>, EgressRecord, Plan) {
+    ) -> (Result<ProviderReply, InferenceKitError>, EgressRecord, Plan) {
         let plan = self.plan(pr, policy);
         let chain: Vec<Arc<dyn ProviderAdapter>> = plan
             .runnable()
@@ -644,11 +644,15 @@ impl AuditSink for DiscardSink {
 /// Why a plan with nothing to run produced no answer. A privacy denial (or a hop that needs the owner's answer first) is
 /// `RequiresShareable`, whatever else also excluded providers: that is the answer the caller can act on. If nothing but the request
 /// kind excluded anyone, keep the executor's `UnsupportedKind`. Otherwise name the filters.
-fn no_runnable_error(plan: &Plan, kind: RequestKind, fallback: AiKitError) -> AiKitError {
+fn no_runnable_error(
+    plan: &Plan,
+    kind: RequestKind,
+    fallback: InferenceKitError,
+) -> InferenceKitError {
     let egress = plan.rejected.iter().any(|r| r.filter == Filter::Egress)
         || plan.hops.iter().any(|h| h.needs_consent);
     if egress {
-        return AiKitError::RequiresShareable {
+        return InferenceKitError::RequiresShareable {
             request_kind: kind.as_str().to_string(),
         };
     }
@@ -661,7 +665,7 @@ fn no_runnable_error(plan: &Plan, kind: RequestKind, fallback: AiKitError) -> Ai
     if filters.is_empty() {
         return fallback;
     }
-    AiKitError::NoEligibleProvider {
+    InferenceKitError::NoEligibleProvider {
         request_kind: kind.as_str().to_string(),
         reason: filters
             .iter()
@@ -1381,7 +1385,10 @@ mod tests {
         let (set, a) = proxied_set();
         let sink = VecSink::default();
         let (result, record, _) = set.run(&pr(&l), &req(), &Policy::default(), &sink).await;
-        assert!(matches!(result, Err(AiKitError::RequiresShareable { .. })));
+        assert!(matches!(
+            result,
+            Err(InferenceKitError::RequiresShareable { .. })
+        ));
         assert_eq!(a.calls(), 0);
         assert_eq!(record.attempts.len(), 1);
         assert_eq!(record.attempts[0].locality, Locality::Saas);

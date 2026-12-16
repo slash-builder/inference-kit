@@ -8,7 +8,12 @@
 use thiserror::Error;
 
 /// Result type for Inference Kit operations.
-pub type Result<T> = std::result::Result<T, AiKitError>;
+pub type Result<T> = std::result::Result<T, InferenceKitError>;
+
+/// The former name of [`InferenceKitError`]. It is the same type, so code that names `AiKitError` (in a `use`, a pattern, an `impl`
+/// or a signature) keeps compiling. It will be removed in a later release.
+#[deprecated(since = "0.2.0", note = "renamed InferenceKitError")]
+pub type AiKitError = InferenceKitError;
 
 /// Inference Kit error types.
 ///
@@ -19,7 +24,7 @@ pub type Result<T> = std::result::Result<T, AiKitError>;
 /// - `QUANTIZATION_UNSUPPORTED = 23`
 /// - `INFERENCE_OOM = 24`
 #[derive(Debug, Error)]
-pub enum AiKitError {
+pub enum InferenceKitError {
     /// Model requested but not found in registry or OS image.
     #[error("Model not found: {model_id}")]
     ModelNotFound { model_id: String },
@@ -76,7 +81,7 @@ pub enum AiKitError {
     RequiresShareable { request_kind: String },
 
     /// Nothing configured, credentialed and healthy could serve this request, and the cause is not the content's label (that is
-    /// [`AiKitError::RequiresShareable`]). `reason` names the filters that excluded every provider (for example `Budget, Health`);
+    /// [`InferenceKitError::RequiresShareable`]). `reason` names the filters that excluded every provider (for example `Budget, Health`);
     /// it never names a provider, a model or any content.
     #[error("No eligible provider for '{request_kind}': {reason}")]
     NoEligibleProvider {
@@ -120,7 +125,7 @@ pub enum AiKitError {
     /// binding) failed: network/transport failure, a non-2xx HTTP response,
     /// or a response body that didn't match the expected shape.
     ///
-    /// Distinct from [`AiKitError::Internal`] on purpose: this is an
+    /// Distinct from [`InferenceKitError::Internal`] on purpose: this is an
     /// *external* dependency failing, not an Inference Kit bug, and callers
     /// (Message Kit transport, dashboards) may want to treat the two
     /// differently (e.g. retry/backoff heuristics for the former only).
@@ -189,7 +194,7 @@ pub enum InferenceErrorCode {
     NoEligibleProvider = 22,
 }
 
-impl AiKitError {
+impl InferenceKitError {
     /// The wire error code for this error (see [`InferenceErrorCode`]).
     ///
     /// `CapabilityDenied` is a Score Kit grant failure that should be enforced at the Message Kit boundary and never
@@ -197,20 +202,19 @@ impl AiKitError {
     pub fn to_inference_error_code(&self) -> InferenceErrorCode {
         use InferenceErrorCode as C;
         match self {
-            AiKitError::ModelNotFound { .. } => C::ModelNotFound,
-            AiKitError::InferenceTimeout { .. } => C::Timeout,
-            AiKitError::CacheEvicted { .. } => C::CacheEvicted,
-            AiKitError::QuantizationUnsupported { .. } => C::QuantizationUnsupported,
-            AiKitError::InferenceOom { .. } => C::Oom,
-            AiKitError::InvalidParams { .. } => C::InvalidParams,
-            AiKitError::UnsupportedKind { .. } => C::RequestKindUnsupported,
-            AiKitError::RequiresShareable { .. } => C::RequiresShareable,
-            AiKitError::NoEligibleProvider { .. } => C::NoEligibleProvider,
-            AiKitError::RequestTooLarge { .. } => C::RequestTooLarge,
-            AiKitError::RemoteBackendError { .. } => C::RemoteBackendFailed,
-            AiKitError::ModelLoadFailed { .. } | AiKitError::IntegrityCheckFailed { .. } => {
-                C::ModelUnavailable
-            }
+            InferenceKitError::ModelNotFound { .. } => C::ModelNotFound,
+            InferenceKitError::InferenceTimeout { .. } => C::Timeout,
+            InferenceKitError::CacheEvicted { .. } => C::CacheEvicted,
+            InferenceKitError::QuantizationUnsupported { .. } => C::QuantizationUnsupported,
+            InferenceKitError::InferenceOom { .. } => C::Oom,
+            InferenceKitError::InvalidParams { .. } => C::InvalidParams,
+            InferenceKitError::UnsupportedKind { .. } => C::RequestKindUnsupported,
+            InferenceKitError::RequiresShareable { .. } => C::RequiresShareable,
+            InferenceKitError::NoEligibleProvider { .. } => C::NoEligibleProvider,
+            InferenceKitError::RequestTooLarge { .. } => C::RequestTooLarge,
+            InferenceKitError::RemoteBackendError { .. } => C::RemoteBackendFailed,
+            InferenceKitError::ModelLoadFailed { .. }
+            | InferenceKitError::IntegrityCheckFailed { .. } => C::ModelUnavailable,
             _ => C::Internal,
         }
     }
@@ -221,16 +225,16 @@ impl AiKitError {
     /// The fabric `ErrorCode` numbers 20-24 are `TOPIC_INVALID`, `TOPIC_UNAUTHORIZED`, `SUBSCRIPTION_NOT_FOUND`,
     /// `PUBLISH_RATE_LIMITED` and `SUBSCRIBE_RATE_LIMITED`; 13 is `ENVELOPE_TOO_LARGE`; 90 is the ops-alert `INTERNAL`. So
     /// a remote peer could trigger an ops alert, and a grant failure looked like an oversized message. Kept only so existing
-    /// callers compile; use [`AiKitError::to_inference_error_code`].
+    /// callers compile; use [`InferenceKitError::to_inference_error_code`].
     #[deprecated(note = "collides with the fabric ErrorCode space; use to_inference_error_code")]
     pub fn to_error_code(&self) -> i32 {
         match self {
-            AiKitError::ModelNotFound { .. } => 20,
-            AiKitError::InferenceTimeout { .. } => 21,
-            AiKitError::CacheEvicted { .. } => 22,
-            AiKitError::QuantizationUnsupported { .. } => 23,
-            AiKitError::InferenceOom { .. } => 24,
-            AiKitError::CapabilityDenied { .. } => 13,
+            InferenceKitError::ModelNotFound { .. } => 20,
+            InferenceKitError::InferenceTimeout { .. } => 21,
+            InferenceKitError::CacheEvicted { .. } => 22,
+            InferenceKitError::QuantizationUnsupported { .. } => 23,
+            InferenceKitError::InferenceOom { .. } => 24,
+            InferenceKitError::CapabilityDenied { .. } => 13,
             _ => 90,
         }
     }
@@ -245,13 +249,13 @@ mod tests {
         use InferenceErrorCode as C;
         let cases = [
             (
-                AiKitError::ModelNotFound {
+                InferenceKitError::ModelNotFound {
                     model_id: "m".into(),
                 },
                 C::ModelNotFound,
             ),
             (
-                AiKitError::InferenceOom {
+                InferenceKitError::InferenceOom {
                     model_id: "m".into(),
                     required_mb: 2,
                     available_mb: 1,
@@ -259,18 +263,18 @@ mod tests {
                 C::Oom,
             ),
             (
-                AiKitError::InvalidParams { reason: "r".into() },
+                InferenceKitError::InvalidParams { reason: "r".into() },
                 C::InvalidParams,
             ),
             (
-                AiKitError::UnsupportedKind {
+                InferenceKitError::UnsupportedKind {
                     request_kind: "image_generation".into(),
                     reason: "r".into(),
                 },
                 C::RequestKindUnsupported,
             ),
             (
-                AiKitError::RequestTooLarge {
+                InferenceKitError::RequestTooLarge {
                     limit_name: "image_pixels".into(),
                     limit: 1,
                     actual: 2,
@@ -278,34 +282,37 @@ mod tests {
                 C::RequestTooLarge,
             ),
             (
-                AiKitError::RequiresShareable {
+                InferenceKitError::RequiresShareable {
                     request_kind: "image_understanding".into(),
                 },
                 C::RequiresShareable,
             ),
             (
-                AiKitError::RemoteBackendError {
+                InferenceKitError::RemoteBackendError {
                     backend: "b".into(),
                     reason: "r".into(),
                 },
                 C::RemoteBackendFailed,
             ),
             (
-                AiKitError::ModelLoadFailed {
+                InferenceKitError::ModelLoadFailed {
                     model_id: "m".into(),
                     reason: "r".into(),
                 },
                 C::ModelUnavailable,
             ),
             (
-                AiKitError::IntegrityCheckFailed {
+                InferenceKitError::IntegrityCheckFailed {
                     model_id: "m".into(),
                     expected: "a".into(),
                     actual: "b".into(),
                 },
                 C::ModelUnavailable,
             ),
-            (AiKitError::Internal { reason: "r".into() }, C::Internal),
+            (
+                InferenceKitError::Internal { reason: "r".into() },
+                C::Internal,
+            ),
         ];
         for (err, want) in cases {
             assert_eq!(err.to_inference_error_code(), want, "{err}");
@@ -314,7 +321,7 @@ mod tests {
 
     #[test]
     fn a_grant_failure_is_reported_as_internal_not_as_a_permissions_answer() {
-        let e = AiKitError::CapabilityDenied {
+        let e = InferenceKitError::CapabilityDenied {
             app_id: "a".into(),
             model_id: "m".into(),
             request_kind: "image_generation".into(),
@@ -326,7 +333,7 @@ mod tests {
     #[allow(deprecated)]
     fn the_deprecated_fabric_mapping_is_still_the_old_one() {
         // Documented as wrong; pinned so nobody "fixes" it silently and breaks a caller that already depends on it.
-        let e = AiKitError::CapabilityDenied {
+        let e = InferenceKitError::CapabilityDenied {
             app_id: "a".into(),
             model_id: "m".into(),
             request_kind: "image_generation".into(),

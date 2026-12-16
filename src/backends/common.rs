@@ -4,7 +4,7 @@
 //! These used to live in `candle.rs` and were reached into by the other backends. Moving them here means a new backend
 //! (for example Z-Image) depends on this module, not on the text backend.
 
-use crate::error::{AiKitError, Result};
+use crate::error::{InferenceKitError, Result};
 use crate::types::ModelMetadata;
 use candle_core::safetensors::SliceSafetensors;
 use candle_core::{DType, Device, Tensor};
@@ -150,8 +150,8 @@ fn forget(path: &str) {
 }
 
 #[cfg_attr(not(any(feature = "image", feature = "embedding")), allow(dead_code))]
-fn changed_since_verified(path: &str) -> AiKitError {
-    AiKitError::Internal {
+fn changed_since_verified(path: &str) -> InferenceKitError {
+    InferenceKitError::Internal {
         reason: format!(
             "model file changed since it was verified against the catalog: {path}. A loaded model keeps using only the file it \
              verified, so it refuses this one, even if the new file has identical content. If the replacement was intentional, restart \
@@ -176,7 +176,7 @@ fn hash_and_record_handle(path: &str, file: &mut File, expected: &str) -> Result
     let actual = hash_handle(file)?;
     if stamp_of(file)? != before {
         forget(path);
-        return Err(AiKitError::Internal {
+        return Err(InferenceKitError::Internal {
             reason: format!("model file changed while it was being verified: {path}"),
         });
     }
@@ -217,7 +217,7 @@ impl VerifiedFile {
     pub(crate) fn open(path: &str) -> Result<Self> {
         let recorded = verified().lock().ok().and_then(|v| v.get(path).copied());
         let Some(was) = recorded else {
-            return Err(AiKitError::Internal {
+            return Err(InferenceKitError::Internal {
                 reason: format!(
                     "model file was never verified against the catalog in this process: {path} (load the model first)"
                 ),
@@ -502,7 +502,7 @@ pub(crate) fn verify_model_files(model: &ModelMetadata) -> Result<String> {
     for (path, expected) in checks {
         let actual = hash_and_record(&path, &expected)?;
         if actual != expected {
-            return Err(AiKitError::IntegrityCheckFailed {
+            return Err(InferenceKitError::IntegrityCheckFailed {
                 model_id: model.id.clone(),
                 expected,
                 actual,
@@ -567,19 +567,21 @@ pub(crate) fn check_vram(device: &Device, model: &ModelMetadata) -> Result<()> {
     }
     let ctx = device
         .as_cuda_device()
-        .map_err(|e| AiKitError::Internal {
+        .map_err(|e| InferenceKitError::Internal {
             reason: e.to_string(),
         })?
         .cuda_stream()
         .context()
         .clone();
-    let (free, _total) = ctx.mem_get_info().map_err(|e| AiKitError::Internal {
-        reason: format!("cannot query free GPU memory: {e}"),
-    })?;
+    let (free, _total) = ctx
+        .mem_get_info()
+        .map_err(|e| InferenceKitError::Internal {
+            reason: format!("cannot query free GPU memory: {e}"),
+        })?;
     let free_mb = (free >> 20) as u64;
     let need_mb = vram_needed_mb(model);
     if need_mb > free_mb {
-        return Err(AiKitError::InferenceOom {
+        return Err(InferenceKitError::InferenceOom {
             model_id: model.id.clone(),
             required_mb: u32::try_from(need_mb).unwrap_or(u32::MAX),
             available_mb: u32::try_from(free_mb).unwrap_or(u32::MAX),
@@ -656,15 +658,21 @@ fn free_vram_mb(_device: &Device) -> Option<u64> {
 /// Turn an `Internal` error that is really a GPU out-of-memory into a typed `InferenceOom`, so callers and the wire contract can tell
 /// "does not fit" from "broken". `required_mb` is 0 because the real need is not known at that point; `available_mb` is the free
 /// memory right now when it can be read. Any other error is returned unchanged.
-pub(crate) fn promote_oom(e: AiKitError, model_id: &str, device: Option<&Device>) -> AiKitError {
+pub(crate) fn promote_oom(
+    e: InferenceKitError,
+    model_id: &str,
+    device: Option<&Device>,
+) -> InferenceKitError {
     match e {
-        AiKitError::Internal { ref reason } if looks_like_oom(reason) => AiKitError::InferenceOom {
-            model_id: model_id.to_string(),
-            required_mb: 0,
-            available_mb: device
-                .and_then(free_vram_mb)
-                .map_or(0, |m| u32::try_from(m).unwrap_or(u32::MAX)),
-        },
+        InferenceKitError::Internal { ref reason } if looks_like_oom(reason) => {
+            InferenceKitError::InferenceOom {
+                model_id: model_id.to_string(),
+                required_mb: 0,
+                available_mb: device
+                    .and_then(free_vram_mb)
+                    .map_or(0, |m| u32::try_from(m).unwrap_or(u32::MAX)),
+            }
+        }
         other => other,
     }
 }
@@ -713,7 +721,7 @@ mod tests {
 
     fn refused(r: Result<VerifiedFile>, what: &str) {
         match r {
-            Err(AiKitError::Internal { reason }) => {
+            Err(InferenceKitError::Internal { reason }) => {
                 assert!(
                     reason.contains("changed since it was verified"),
                     "{what}: {reason}"
@@ -735,7 +743,7 @@ mod tests {
         std::fs::write(&path, b"the weights").unwrap();
         let r = VerifiedFile::open(path.to_str().unwrap());
         assert!(
-            matches!(r, Err(AiKitError::Internal { reason }) if reason.contains("never verified"))
+            matches!(r, Err(InferenceKitError::Internal { reason }) if reason.contains("never verified"))
         );
     }
 
@@ -853,7 +861,7 @@ mod tests {
         std::fs::rename(&other, &p).unwrap();
         assert!(matches!(
             VerifiedMaps::open(&[p.as_str()]),
-            Err(AiKitError::Internal { reason }) if reason.contains("changed since it was verified")
+            Err(InferenceKitError::Internal { reason }) if reason.contains("changed since it was verified")
         ));
         assert!(VerifiedMaps::open(&["/nonexistent/x"]).is_err());
     }
@@ -923,7 +931,7 @@ mod tests {
         std::fs::write(&p, b).unwrap();
         assert!(matches!(
             maps.recheck(),
-            Err(AiKitError::Internal { reason }) if reason.contains("changed since it was verified")
+            Err(InferenceKitError::Internal { reason }) if reason.contains("changed since it was verified")
         ));
     }
 
@@ -937,7 +945,7 @@ mod tests {
         m.hash = "0".into();
         assert!(matches!(
             verify_model_files(&m),
-            Err(AiKitError::IntegrityCheckFailed { .. })
+            Err(InferenceKitError::IntegrityCheckFailed { .. })
         ));
         assert!(
             VerifiedFile::open(path.to_str().unwrap()).is_err(),
@@ -960,27 +968,27 @@ mod tests {
 
     #[test]
     fn a_gpu_out_of_memory_message_becomes_a_typed_error_and_nothing_else_does() {
-        let oom = AiKitError::Internal {
+        let oom = InferenceKitError::Internal {
             reason: "z_image vae decode: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"
                 .into(),
         };
         assert!(matches!(
             promote_oom(oom, "m", None),
-            AiKitError::InferenceOom { .. }
+            InferenceKitError::InferenceOom { .. }
         ));
-        let other = AiKitError::Internal {
+        let other = InferenceKitError::Internal {
             reason: "shape mismatch".into(),
         };
         assert!(matches!(
             promote_oom(other, "m", None),
-            AiKitError::Internal { .. }
+            InferenceKitError::Internal { .. }
         ));
-        let typed = AiKitError::ModelNotFound {
+        let typed = InferenceKitError::ModelNotFound {
             model_id: "m".into(),
         };
         assert!(matches!(
             promote_oom(typed, "m", None),
-            AiKitError::ModelNotFound { .. }
+            InferenceKitError::ModelNotFound { .. }
         ));
     }
 

@@ -29,7 +29,7 @@ use crate::backends::common::{
     check_vram, device_for, verify_model_files, DevicePreference, VerifiedFile, VerifiedMaps,
 };
 use crate::backends::zimage::{ZImageFiles, ZImagePipeline};
-use crate::error::{AiKitError, Result};
+use crate::error::{InferenceKitError, Result};
 use crate::modality::{
     unsupported, GeneratedImage, ImageGenParams, Output, Request, RequestKind, RequestService,
 };
@@ -116,14 +116,14 @@ impl CandleImageService {
             .registry
             .get(id)
             .cloned()
-            .ok_or_else(|| AiKitError::ModelNotFound {
+            .ok_or_else(|| InferenceKitError::ModelNotFound {
                 model_id: id.to_string(),
             })?;
         if self.commercial_only {
             self.registry.check_licence(id, false)?;
         }
         if m.kind() != RequestKind::ImageGeneration {
-            return Err(AiKitError::ModelLoadFailed {
+            return Err(InferenceKitError::ModelLoadFailed {
                 model_id: id.to_string(),
                 reason: format!(
                     "'{id}' is a {} model, not an image-generation model",
@@ -140,7 +140,7 @@ impl CandleImageService {
             return Ok(());
         }
         let model = self.model_meta(id)?;
-        let fail = |reason: String| AiKitError::ModelLoadFailed {
+        let fail = |reason: String| InferenceKitError::ModelLoadFailed {
             model_id: id.to_string(),
             reason,
         };
@@ -181,7 +181,7 @@ impl CandleImageService {
             };
             self.loaded
                 .write()
-                .map_err(|_| AiKitError::Internal {
+                .map_err(|_| InferenceKitError::Internal {
                     reason: "loaded-model lock poisoned".into(),
                 })?
                 .insert(
@@ -217,7 +217,7 @@ impl CandleImageService {
         })?;
         self.loaded
             .write()
-            .map_err(|_| AiKitError::Internal {
+            .map_err(|_| InferenceKitError::Internal {
                 reason: "loaded-model lock poisoned".into(),
             })?
             .insert(
@@ -256,15 +256,15 @@ impl CandleImageService {
         let model = self
             .loaded
             .read()
-            .map_err(|_| AiKitError::Internal {
+            .map_err(|_| InferenceKitError::Internal {
                 reason: "loaded-model lock poisoned".into(),
             })?
             .get(&p.model_id)
             .cloned()
-            .ok_or_else(|| AiKitError::ModelNotFound {
+            .ok_or_else(|| InferenceKitError::ModelNotFound {
                 model_id: p.model_id.clone(),
             })?;
-        let loaded = model.lock().map_err(|_| AiKitError::Internal {
+        let loaded = model.lock().map_err(|_| InferenceKitError::Internal {
             reason: "image model lock poisoned".into(),
         })?;
         let started = std::time::Instant::now();
@@ -279,11 +279,13 @@ impl CandleImageService {
         // The Euler-ancestral sampler draws fresh noise on every step but the last, from Candle's own RNG. That RNG can only be
         // seeded on CUDA, so seed it there (on the CPU only `steps = 1`, which draws none, is reproducible).
         if m.device.is_cuda() {
-            m.device.set_seed(seed).map_err(|e| AiKitError::Internal {
-                reason: format!("seeding the GPU RNG: {e}"),
-            })?;
+            m.device
+                .set_seed(seed)
+                .map_err(|e| InferenceKitError::Internal {
+                    reason: format!("seeding the GPU RNG: {e}"),
+                })?;
         }
-        let internal = |what: &str, e: candle_core::Error| AiKitError::Internal {
+        let internal = |what: &str, e: candle_core::Error| InferenceKitError::Internal {
             reason: format!("{what}: {e}"),
         };
 
@@ -467,12 +469,15 @@ pub(crate) fn encode_png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>>
         let mut enc = png::Encoder::new(&mut out, width, height);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().map_err(|e| AiKitError::Internal {
-            reason: format!("png header: {e}"),
-        })?;
-        w.write_image_data(rgb).map_err(|e| AiKitError::Internal {
-            reason: format!("png data: {e}"),
-        })?;
+        let mut w = enc
+            .write_header()
+            .map_err(|e| InferenceKitError::Internal {
+                reason: format!("png header: {e}"),
+            })?;
+        w.write_image_data(rgb)
+            .map_err(|e| InferenceKitError::Internal {
+                reason: format!("png data: {e}"),
+            })?;
     }
     Ok(out)
 }
@@ -489,7 +494,7 @@ fn from_verified<T>(
     what: &str,
     build: impl FnOnce(candle_nn::VarBuilder<'_>) -> candle_core::Result<T>,
 ) -> Result<T> {
-    let fail = |e: candle_core::Error| AiKitError::ModelLoadFailed {
+    let fail = |e: candle_core::Error| InferenceKitError::ModelLoadFailed {
         model_id: model_id.to_string(),
         reason: format!("{what}: {e}"),
     };
@@ -579,7 +584,7 @@ models:
             .unwrap()
             .with_commercial_only();
         match svc.load_model("dev-model") {
-            Err(AiKitError::ModelLoadFailed { reason, .. }) => {
+            Err(InferenceKitError::ModelLoadFailed { reason, .. }) => {
                 assert!(reason.contains("licence"), "{reason}")
             }
             other => panic!("expected a licence refusal, got {other:?}"),

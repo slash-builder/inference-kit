@@ -11,7 +11,7 @@
 use crate::backends::common::{
     check_vram, device_for, verify_model_files, DevicePreference, VerifiedFile, VerifiedMaps,
 };
-use crate::error::{AiKitError, Result};
+use crate::error::{InferenceKitError, Result};
 use crate::modality::{
     unsupported, EmbeddingParams, EmbeddingResponse, Output, Request, RequestKind, RequestService,
 };
@@ -61,14 +61,14 @@ impl CandleEmbeddingService {
             .registry
             .get(id)
             .cloned()
-            .ok_or_else(|| AiKitError::ModelNotFound {
+            .ok_or_else(|| InferenceKitError::ModelNotFound {
                 model_id: id.to_string(),
             })?;
         if self.commercial_only {
             self.registry.check_licence(id, false)?;
         }
         if m.kind() != RequestKind::Embedding {
-            return Err(AiKitError::ModelLoadFailed {
+            return Err(InferenceKitError::ModelLoadFailed {
                 model_id: id.to_string(),
                 reason: format!(
                     "'{id}' is a {} model, not an embedding model",
@@ -84,7 +84,7 @@ impl CandleEmbeddingService {
             return Ok(());
         }
         let model = self.model_meta(id)?;
-        let fail = |reason: String| AiKitError::ModelLoadFailed {
+        let fail = |reason: String| InferenceKitError::ModelLoadFailed {
             model_id: id.to_string(),
             reason,
         };
@@ -121,7 +121,7 @@ impl CandleEmbeddingService {
         let bert = bert?;
         self.loaded
             .write()
-            .map_err(|_| AiKitError::Internal {
+            .map_err(|_| InferenceKitError::Internal {
                 reason: "loaded-model lock poisoned".into(),
             })?
             .insert(
@@ -142,26 +142,26 @@ impl CandleEmbeddingService {
         let model = self
             .loaded
             .read()
-            .map_err(|_| AiKitError::Internal {
+            .map_err(|_| InferenceKitError::Internal {
                 reason: "loaded-model lock poisoned".into(),
             })?
             .get(&p.model_id)
             .cloned()
-            .ok_or_else(|| AiKitError::ModelNotFound {
+            .ok_or_else(|| InferenceKitError::ModelNotFound {
                 model_id: p.model_id.clone(),
             })?;
-        let m = model.lock().map_err(|_| AiKitError::Internal {
+        let m = model.lock().map_err(|_| InferenceKitError::Internal {
             reason: "embedding model lock poisoned".into(),
         })?;
         let started = std::time::Instant::now();
-        let internal = |what: &str, e: candle_core::Error| AiKitError::Internal {
+        let internal = |what: &str, e: candle_core::Error| InferenceKitError::Internal {
             reason: format!("{what}: {e}"),
         };
 
         let enc = m
             .tokenizer
             .encode_batch(p.inputs.clone(), true)
-            .map_err(|e| AiKitError::Internal {
+            .map_err(|e| InferenceKitError::Internal {
                 reason: format!("tokenize: {e}"),
             })?;
         let prompt_tokens: u32 = enc
@@ -378,7 +378,7 @@ models:
             .unwrap();
         assert!(matches!(
             svc.load_model("tiny"),
-            Err(AiKitError::IntegrityCheckFailed { .. })
+            Err(InferenceKitError::IntegrityCheckFailed { .. })
         ));
         assert!(!svc.loaded.read().unwrap().contains_key("tiny"));
     }
@@ -423,7 +423,7 @@ models:
     }
 
     fn refused_for_licence(r: Result<()>) -> bool {
-        matches!(r, Err(AiKitError::ModelLoadFailed { reason, .. }) if reason.contains("licence"))
+        matches!(r, Err(InferenceKitError::ModelLoadFailed { reason, .. }) if reason.contains("licence"))
     }
 
     #[test]
