@@ -2404,7 +2404,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokenizers 0.20.4",
  "tokio",
  "tokio-test",
