@@ -1924,10 +1924,13 @@ mod tests {
     #[tokio::test]
     async fn a_local_provider_needs_no_policy_rule_but_a_stopped_server_is_unavailable_not_a_network_fault(
     ) {
-        // a closed port on loopback: connection refused
+        // a closed port on loopback: connection refused. Linux and macOS refuse at once; Windows retransmits the SYN first and
+        // reports the refusal only after several seconds. The deadlines are generous so that every platform reaches the
+        // refusal, which is what is being classified (a connect that merely times out is `Timeout`, see the connect-timeout test).
         let mut c = OpenAiCompatConfig::ollama("m");
         c.base_url = "http://127.0.0.1:9".into();
-        c.timeout = Duration::from_secs(3);
+        c.timeout = Duration::from_secs(30);
+        c.connect_timeout = Duration::from_secs(30);
         let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
         assert_eq!(
             a.call(&text("q")).await.unwrap_err(),
@@ -3442,12 +3445,15 @@ mod tests {
         assert_eq!(ledger.spent(), embed_worst(&ledger, &["hi"]));
 
         let ledger = Arc::new(Ledger::new(10_000_000));
+        // A closed loopback port. Windows reports the refusal only after several seconds (SYN retransmits), so the deadlines
+        // are generous: a short connect timeout would turn the refusal into `Timeout` there. Either way nothing was sent, which
+        // the ledger assertion below checks.
         let a = saas_at(
             "http://127.0.0.1:1",
             key_source(),
             &ledger,
-            Duration::from_secs(5),
-            Duration::from_secs(1),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
         );
         assert_eq!(
             a.call(&embed_req(&["hi"])).await.unwrap_err(),
