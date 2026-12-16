@@ -34,6 +34,8 @@ In scope: the code and the documentation in **this repository**. Of particular i
 * the spend ledger: a way to spend past a budget;
 * model-file verification: a model that loads although its BLAKE3 hash does not match its catalog entry;
 * the provider adapters: an unbounded read of a reply, or a request sent to a different host than the one that was classified;
-* the command-line binary.
+* the command-line binary (apart from the two opt-in flags named below).
+
+Out of scope by design (documented, opt-in, run by the person who passes the flag): the command-line binary's `route --verify exec`, which **runs model-written Python with no sandbox**, and its `--cloud-cmd`, which **runs a shell command** of the caller's choosing. Both are for a developer's own machine and are described in the CLI help; running either on untrusted input is the caller's decision.
 
 Out of scope: the model weights and the services you point the crate at (Hugging Face, Anthropic, Google, Ollama, llama.cpp and so on), third-party crates and their advisories (report those upstream; `cargo-deny` runs in CI), the `cuda` feature's driver and toolkit, and GitHub and Rust themselves. If you are not sure where something belongs, report it here, privately.
