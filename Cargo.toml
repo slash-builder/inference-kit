@@ -56,7 +56,7 @@ thiserror = "1.0"
 candle-core = { version = "0.11", optional = true }
 candle-nn = { version = "0.11", optional = true }
 candle-transformers = { version = "0.11", optional = true }
-tokenizers = { version = "0.20", optional = true, default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["onig"] }
 # PNG encoder for the image backend (pure Rust).
 png = { version = "0.17", optional = true }
 # tflite = "0.1"  # Optional TensorFlow Lite, still deferred
