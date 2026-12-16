@@ -11,9 +11,32 @@ Inference Kit gives an application one inference API over local models and, only
 | Cargo package | `slashbuilder-inference-kit` |
 | Library (`use ...`) | `inference_kit` |
 | Command-line binary | `inference-kit` |
-| Environment variables | `AI_KIT_*` (the crate's earlier name; see below) |
+| Error type | `InferenceKitError` |
+| Environment variables | `INFERENCE_KIT_*` |
 
-Version 0.2.0 is the first public release. The crate was developed privately under the name "AI Kit" before it was published; two traces of that name remain in the public API and are kept for now: the error type `AiKitError` and the `AI_KIT_*` environment variables (`AI_KIT_DEVICE`, `AI_KIT_MODEL_DIR` and so on). Renaming them is a breaking change and is planned before 1.0; see `CHANGELOG.md`.
+Version 0.2.0 is the first public release. The crate was developed privately under the name "AI Kit" (package `ai-kit`, library `ai_kit`, binary `ai-kit-cli`) before it was published. Two older names are still honoured so that existing code and deployments keep working:
+
+- The error type was `AiKitError`. It is now `InferenceKitError`; `AiKitError` remains as a **deprecated type alias** of the same type (`pub type AiKitError = InferenceKitError`), so a `use`, a pattern, an `impl` or a signature that names it still compiles, with a deprecation warning. It will be removed in a later release.
+- The environment variables were `AI_KIT_*`. Each is now `INFERENCE_KIT_*`. **The new name wins:** if it is set (even to an empty string) its value is used and the old name is not read. If only the old name is set it is still honoured. The two are never combined. The library never prints anything about this; the `inference-kit` binary prints one line to stderr, the first time it uses an old name, that names the old variable and never its value.
+
+None of these variables holds a secret (they are directories, URLs, model ids and numbers). API keys are not read from `INFERENCE_KIT_*` or `AI_KIT_*`: see "Cloud features and data egress".
+
+| Old name | New name | Used by | Secret |
+|---|---|---|---|
+| `AI_KIT_DEVICE` | `INFERENCE_KIT_DEVICE` | CLI and tests: `cpu`, `cuda`, `cuda:N` or `auto` | no |
+| `AI_KIT_MODEL_DIR` | `INFERENCE_KIT_MODEL_DIR` | CLI: directory holding `catalog.yaml` (default `./dev-models`); tests | no |
+| `AI_KIT_TEST_MODEL` | `INFERENCE_KIT_TEST_MODEL` | `#[ignore]`d tests: model id | no |
+| `AI_KIT_MM_CATALOG` | `INFERENCE_KIT_MM_CATALOG` | `#[ignore]`d multimodal tests: catalog path | no |
+| `AI_KIT_ZIMAGE_NATIVE` | `INFERENCE_KIT_ZIMAGE_NATIVE` | `#[ignore]`d Z-Image test: snapshot directory | no |
+| `AI_KIT_ZIMAGE_GGUF` | `INFERENCE_KIT_ZIMAGE_GGUF` | `#[ignore]`d Z-Image test: GGUF file | no |
+| `AI_KIT_ZIMAGE_REF` | `INFERENCE_KIT_ZIMAGE_REF` | `#[ignore]`d Z-Image test: reference dump directory | no |
+| `AI_KIT_OLLAMA_MODEL` | `INFERENCE_KIT_OLLAMA_MODEL` | `#[ignore]`d live Ollama tests: model id | no |
+| `AI_KIT_OLLAMA_URL` | `INFERENCE_KIT_OLLAMA_URL` | `#[ignore]`d live Ollama tests: base URL | no |
+| `AI_KIT_OLLAMA_CTX` | `INFERENCE_KIT_OLLAMA_CTX` | `#[ignore]`d live Ollama tests: context tokens | no |
+| `AI_KIT_LIVE_URL` | `INFERENCE_KIT_LIVE_URL` | `#[ignore]`d live llama.cpp test: base URL | no |
+| `AI_KIT_LIVE_MODEL` | `INFERENCE_KIT_LIVE_MODEL` | `#[ignore]`d live llama.cpp test: model id | no |
+| `AI_KIT_LIVE_CTX` | `INFERENCE_KIT_LIVE_CTX` | `#[ignore]`d live llama.cpp test: context tokens | no |
+| `AI_KIT_LIVE_EXPECT` | `INFERENCE_KIT_LIVE_EXPECT` | `#[ignore]`d live llama.cpp test: `fits` or `failed` | no |
 
 ## Status
 
@@ -113,7 +136,7 @@ cargo build --release --features cuda          # ~6 min first time (compiles Can
 ./target/release/inference-kit bench --model tinyllama --prompt-file p.txt --device cuda --max-tokens 64
 ```
 
-`--device` (or `AI_KIT_DEVICE`) takes `cpu` (default), `cuda`, `cuda:N` or `auto`. In code:
+`--device` (or `INFERENCE_KIT_DEVICE`) takes `cpu` (default), `cuda`, `cuda:N` or `auto`. In code:
 `CandleInferenceService::with_device(catalog, DevicePreference::Cuda(0))`; `device_of(model_id)` says where a loaded model is running.
 
 **It fails hard, it does not fall back.** An explicit `cuda`/`cuda:N` that is missing, or not compiled in, makes
@@ -194,7 +217,7 @@ then by the same privacy, fit and policy rules as the text router. `RequestKind`
 
 "Ready for any kind of request" means: every kind is representable and validated; a request nobody can serve gets a typed `UnsupportedKind` with the reason (never a
 wrong-kind-of-model answer); a request only the cloud could serve, with private content, is `RequiresShareable` rather than leaked; an out-of-memory error stays an `InferenceOom` all the way out
-(`AiKitError::to_inference_error_code()` gives the wire code; the old `to_error_code()` is deprecated because its numbers collide with the fabric error space).
+(`InferenceKitError::to_inference_error_code()` gives the wire code; the old `to_error_code()` is deprecated because its numbers collide with the fabric error space).
 
 **Grants and re-typing.** `RoutedRequest::with_granted(&[kinds])` carries the verdict the Message Kit boundary reached (Score Kit grants): a kind that was not granted is refused with `CapabilityDenied`
 before anything runs. Treating free text that is really a picture request ("paint me a watercolor of a lighthouse") as an image request is **opt-in** (`MultiHybridService::with_retyping()`), and

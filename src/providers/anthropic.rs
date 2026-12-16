@@ -466,7 +466,7 @@ mod tests {
     use crate::egress::{
         AgeBand, Label, Policy, ProviderMatch, Purpose, Rule, SourceKind, Subject, VecSink,
     };
-    use crate::error::AiKitError;
+    use crate::error::InferenceKitError;
     use crate::provider::{run_chain, ChainConfig, ScriptedProvider};
     use crate::types::InferenceParams;
     use std::sync::Mutex;
@@ -795,7 +795,7 @@ mod tests {
         .await
         .unwrap_err();
         let shown = format!("{e} {e:?}");
-        assert!(matches!(e, AiKitError::RemoteBackendError { .. }));
+        assert!(matches!(e, InferenceKitError::RemoteBackendError { .. }));
         assert!(!shown.contains("SECRET") && !shown.contains(KEY), "{shown}");
     }
 

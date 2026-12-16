@@ -27,7 +27,7 @@
 //! threaded across calls). Extending the trait to cover any of those is a
 //! separate, larger design conversation, out of scope here.
 
-use crate::error::{AiKitError, Result};
+use crate::error::{InferenceKitError, Result};
 use crate::service::InferenceService;
 use crate::types::{CacheStats, InferenceParams, InferenceResponse};
 
@@ -55,7 +55,7 @@ pub struct ClaudeProxyConfig {
     /// Checked like the Anthropic provider adapter's: it must parse, be `http(s)` with no
     /// user-info, query or fragment, and be **`https`** unless the host is a loopback IP literal
     /// (`http://127.0.0.1:8080`, `http://[::1]:8080`; `localhost` is not excepted). Anything else
-    /// is [`AiKitError::InvalidParams`] from [`ClaudeProxyInferenceService::new`], because the
+    /// is [`InferenceKitError::InvalidParams`] from [`ClaudeProxyInferenceService::new`], because the
     /// request carries the key and the prompt and plain http would hand both to anyone on the path.
     pub base_url: Option<String>,
 }
@@ -83,17 +83,17 @@ pub struct ClaudeProxyInferenceService {
 impl ClaudeProxyInferenceService {
     /// Construct a new proxy backend.
     ///
-    /// Fails fast with [`AiKitError::InvalidParams`] if `api_key` is empty —
+    /// Fails fast with [`InferenceKitError::InvalidParams`] if `api_key` is empty —
     /// this is the "inert even with the feature compiled in" gate described
     /// in the module doc: enabling `--features claude-proxy` alone cannot
     /// cause any prompt to leave the device, an explicit key is also
     /// required.
     ///
-    /// Also fails with [`AiKitError::InvalidParams`] for a `base_url` that is not acceptable (see
+    /// Also fails with [`InferenceKitError::InvalidParams`] for a `base_url` that is not acceptable (see
     /// [`ClaudeProxyConfig::base_url`]); the URL is not echoed in the error, as it may hold a credential.
     pub fn new(config: ClaudeProxyConfig) -> Result<Self> {
         if config.api_key.trim().is_empty() {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: "ClaudeProxyConfig.api_key must not be empty (this backend is inert \
                          without an explicit key, even when the claude-proxy feature is compiled in)"
                     .to_string(),
@@ -101,7 +101,7 @@ impl ClaudeProxyInferenceService {
         }
 
         let base = crate::remote_url::remote_base(config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL))
-            .map_err(|_| AiKitError::InvalidParams {
+            .map_err(|_| InferenceKitError::InvalidParams {
                 reason: "ClaudeProxyConfig.base_url must be an https URL with no user-info, query or \
                          fragment (http is accepted only for a loopback IP literal such as 127.0.0.1)"
                     .to_string(),
@@ -111,7 +111,7 @@ impl ClaudeProxyInferenceService {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| AiKitError::RemoteBackendError {
+            .map_err(|e| InferenceKitError::RemoteBackendError {
                 backend: "claude".to_string(),
                 reason: format!("failed to build HTTP client: {e}"),
             })?;
@@ -129,7 +129,7 @@ impl ClaudeProxyInferenceService {
     fn request(&self, url: &str, body: &MessagesRequest<'_>) -> Result<reqwest::RequestBuilder> {
         let key =
             crate::sensitive_header::sensitive_header_value(&self.api_key).ok_or_else(|| {
-                AiKitError::RemoteBackendError {
+                InferenceKitError::RemoteBackendError {
                     backend: "claude".to_string(),
                     reason: "the API key is not a valid HTTP header value".to_string(),
                 }
@@ -233,7 +233,7 @@ impl InferenceService for ClaudeProxyInferenceService {
 
         let start = std::time::Instant::now();
         let response = self.request(&url, &body)?.send().await.map_err(|e| {
-            AiKitError::RemoteBackendError {
+            InferenceKitError::RemoteBackendError {
                 backend: "claude".to_string(),
                 reason: format!("HTTP request to {url} failed: {e}"),
             }
@@ -244,7 +244,7 @@ impl InferenceService for ClaudeProxyInferenceService {
         let bytes = response
             .bytes()
             .await
-            .map_err(|e| AiKitError::RemoteBackendError {
+            .map_err(|e| InferenceKitError::RemoteBackendError {
                 backend: "claude".to_string(),
                 reason: format!("failed to read response body: {e}"),
             })?;
@@ -255,14 +255,14 @@ impl InferenceService for ClaudeProxyInferenceService {
                 Some(kind) => format!("HTTP {status}: {kind}"),
                 None => format!("HTTP {status}"),
             };
-            return Err(AiKitError::RemoteBackendError {
+            return Err(InferenceKitError::RemoteBackendError {
                 backend: "claude".to_string(),
                 reason,
             });
         }
 
         let parsed: MessagesResponse =
-            serde_json::from_slice(&bytes).map_err(|e| AiKitError::RemoteBackendError {
+            serde_json::from_slice(&bytes).map_err(|e| InferenceKitError::RemoteBackendError {
                 backend: "claude".to_string(),
                 reason: format!("response did not match expected Messages API shape: {e}"),
             })?;
@@ -276,10 +276,12 @@ impl InferenceService for ClaudeProxyInferenceService {
             .collect::<Vec<_>>()
             .join("");
 
-        let usage = parsed.usage.ok_or_else(|| AiKitError::RemoteBackendError {
-            backend: "claude".to_string(),
-            reason: "response missing usage object".to_string(),
-        })?;
+        let usage = parsed
+            .usage
+            .ok_or_else(|| InferenceKitError::RemoteBackendError {
+                backend: "claude".to_string(),
+                reason: "response missing usage object".to_string(),
+            })?;
 
         let session_id = params.session_id.clone().unwrap_or_default();
 
@@ -317,7 +319,7 @@ impl InferenceService for ClaudeProxyInferenceService {
         // is the source of truth for whether a model_id is valid — an
         // invalid one surfaces as a `RemoteBackendError` from `infer()`.
         if model_id.trim().is_empty() {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: "model_id cannot be empty".to_string(),
             });
         }
@@ -439,7 +441,10 @@ mod tests {
             api_key: String::new(),
             base_url: None,
         });
-        assert!(matches!(result, Err(AiKitError::InvalidParams { .. })));
+        assert!(matches!(
+            result,
+            Err(InferenceKitError::InvalidParams { .. })
+        ));
     }
 
     #[test]
@@ -448,7 +453,10 @@ mod tests {
             api_key: "   ".to_string(),
             base_url: None,
         });
-        assert!(matches!(result, Err(AiKitError::InvalidParams { .. })));
+        assert!(matches!(
+            result,
+            Err(InferenceKitError::InvalidParams { .. })
+        ));
     }
 
     #[test]
@@ -576,7 +584,7 @@ mod tests {
             .expect_err("non-2xx should error");
 
         match err {
-            AiKitError::RemoteBackendError { backend, reason } => {
+            InferenceKitError::RemoteBackendError { backend, reason } => {
                 assert_eq!(backend, "claude");
                 assert!(reason.contains("401"), "{reason}");
                 assert!(reason.contains("authentication_error"), "{reason}");
@@ -589,7 +597,7 @@ mod tests {
     const CANARY: &str = "CANARY-PROMPT-FRAGMENT-7f3a";
 
     /// What an error from `infer()` shows to a reader of logs: its `Display` and its `Debug`.
-    fn shown(err: &AiKitError) -> String {
+    fn shown(err: &InferenceKitError) -> String {
         format!("{err} | {err:?}")
     }
 
@@ -666,7 +674,7 @@ mod tests {
             );
             assert!(text.contains(&status.to_string()), "{text}");
             match err {
-                AiKitError::RemoteBackendError { backend, reason } => {
+                InferenceKitError::RemoteBackendError { backend, reason } => {
                     assert_eq!(backend, "claude");
                     // exactly the status (and the type when it is a short identifier), nothing else
                     let expected = if token.is_empty() {
@@ -744,7 +752,10 @@ mod tests {
             "",
         ] {
             assert!(
-                matches!(config_with(bad), Err(AiKitError::InvalidParams { .. })),
+                matches!(
+                    config_with(bad),
+                    Err(InferenceKitError::InvalidParams { .. })
+                ),
                 "{bad:?} must be refused"
             );
         }
@@ -805,7 +816,7 @@ mod tests {
             .await
             .expect_err("malformed body should error");
 
-        assert!(matches!(err, AiKitError::RemoteBackendError { .. }));
+        assert!(matches!(err, InferenceKitError::RemoteBackendError { .. }));
     }
 
     #[tokio::test]
@@ -828,7 +839,7 @@ mod tests {
             .expect_err("missing usage should error");
 
         match err {
-            AiKitError::RemoteBackendError { reason, .. } => {
+            InferenceKitError::RemoteBackendError { reason, .. } => {
                 assert!(reason.contains("usage"));
             }
             other => panic!("expected RemoteBackendError, got {other:?}"),
@@ -843,7 +854,7 @@ mod tests {
         assert!(service.load_model("claude-sonnet-4-5").await.is_ok());
         assert!(matches!(
             service.load_model("").await,
-            Err(AiKitError::InvalidParams { .. })
+            Err(InferenceKitError::InvalidParams { .. })
         ));
     }
 

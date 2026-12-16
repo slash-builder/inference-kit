@@ -85,9 +85,53 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// One stderr line per `key`, however often it is asked for. Never stdout.
+#[cfg(feature = "candle")]
+fn say_once(key: String, line: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = SAID
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut s| s.insert(key))
+        .unwrap_or(true);
+    if first {
+        eprintln!("{line}");
+    }
+}
+
+/// Read `INFERENCE_KIT_<suffix>`, falling back to the deprecated `AI_KIT_<suffix>`. The first time the old name is the one used,
+/// one line goes to stderr that names the old variable and never its value. A variable that is set but is not valid UTF-8 is treated
+/// as unset, with one stderr line that names it and never shows its value. Nothing is printed to stdout.
+#[cfg(feature = "candle")]
+fn env_var(suffix: &str) -> Option<String> {
+    use inference_kit::env::Lookup;
+    match inference_kit::env::lookup_detailed(suffix) {
+        Lookup::Unset => None,
+        Lookup::Found(found) => {
+            if let Some(notice) = found.notice() {
+                say_once(format!("deprecated:{suffix}"), &notice);
+            }
+            Some(found.into_value())
+        }
+        l @ Lookup::NotUnicode { .. } => {
+            if let (Some(line), Lookup::NotUnicode { name }) = (l.invalid_notice(), &l) {
+                say_once(format!("invalid:{name}"), &line);
+            }
+            None
+        }
+    }
+}
+
 #[cfg(feature = "candle")]
 fn default_catalog_path() -> String {
-    env::var("AI_KIT_MODEL_DIR").unwrap_or_else(|_| "./dev-models".to_string()) + "/catalog.yaml"
+    // An empty value is "not set" here, so it is the default directory and not a catalog at the filesystem root. (The library rule in
+    // `inference_kit::env` is that a set new name wins even when empty, so an empty new value also hides the old name.)
+    env_var("MODEL_DIR")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "./dev-models".to_string())
+        + "/catalog.yaml"
 }
 
 #[cfg(feature = "candle")]
@@ -126,7 +170,7 @@ async fn cmd_infer_async(args: &[String]) -> ExitCode {
         flag_value(args, "--session-id").map(inference_kit::types::SessionId::from_string);
     let catalog_path = flag_value(args, "--catalog").unwrap_or_else(default_catalog_path);
     let device = match flag_value(args, "--device")
-        .or_else(|| env::var("AI_KIT_DEVICE").ok())
+        .or_else(|| env_var("DEVICE"))
         .map(|v| v.parse::<DevicePreference>())
         .transpose()
     {
@@ -308,7 +352,7 @@ async fn cmd_bench_async(args: &[String]) -> ExitCode {
         .unwrap_or(3);
     let catalog_path = flag_value(args, "--catalog").unwrap_or_else(default_catalog_path);
     let device = match flag_value(args, "--device")
-        .or_else(|| env::var("AI_KIT_DEVICE").ok())
+        .or_else(|| env_var("DEVICE"))
         .map(|v| v.parse::<DevicePreference>())
         .transpose()
     {
@@ -450,7 +494,7 @@ impl inference_kit::InferenceService for CommandCloud {
             .write_all(p.prompt.as_bytes())?;
         let out = child.wait_with_output()?;
         if !out.status.success() {
-            return Err(inference_kit::AiKitError::RemoteBackendError {
+            return Err(inference_kit::InferenceKitError::RemoteBackendError {
                 backend: "command".into(),
                 reason: format!("cloud command exited with {}", out.status),
             });
@@ -477,7 +521,7 @@ impl inference_kit::InferenceService for CommandCloud {
         Ok(())
     }
     async fn cache_stats(&self) -> inference_kit::Result<inference_kit::types::CacheStats> {
-        Err(inference_kit::AiKitError::Internal {
+        Err(inference_kit::InferenceKitError::Internal {
             reason: "n/a".into(),
         })
     }
@@ -505,7 +549,7 @@ fn scratch_name_at(nanos: u128) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     format!(
-        "ak-verify-{}-{nanos:x}-{}",
+        "ik-verify-{}-{nanos:x}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     )
@@ -731,7 +775,7 @@ fn parse_privacy(s: &str) -> inference_kit::Privacy {
 #[cfg(feature = "candle")]
 fn device_flag(args: &[String]) -> inference_kit::DevicePreference {
     flag_value(args, "--device")
-        .or_else(|| env::var("AI_KIT_DEVICE").ok())
+        .or_else(|| env_var("DEVICE"))
         .and_then(|v| v.parse().ok())
         .unwrap_or_default()
 }
@@ -820,7 +864,7 @@ async fn cmd_route_async(args: &[String]) -> ExitCode {
     let explain = args.iter().any(|a| a == "--explain");
     let policy = match flag_value(args, "--policy") {
         Some(f) => match std::fs::read_to_string(&f)
-            .map_err(inference_kit::AiKitError::from)
+            .map_err(inference_kit::InferenceKitError::from)
             .and_then(|s| RoutePolicy::from_yaml(&s))
         {
             Ok(p) => p,
@@ -1421,10 +1465,12 @@ mod tests {
         let victim = victim_dir.path().join("victim.txt");
         std::fs::write(&victim, "precious").unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        // where the original implementation wrote: `<temp_dir>/ak-verify-<pid>.py`
+        // The original implementation wrote `<temp_dir>/ak-verify-<pid>.py` (its scratch prefix was `ak-verify-`; it is `ik-verify-`
+        // now). The symlink is planted at the *current* prefix on purpose: a regression to a predictable path under today's name would
+        // be written through it, and the test would catch that.
         let old_path = tmp
             .path()
-            .join(format!("ak-verify-{}.py", std::process::id()));
+            .join(format!("ik-verify-{}.py", std::process::id()));
         symlink(&victim, &old_path).unwrap();
         std::env::set_var("TMPDIR", tmp.path());
 
@@ -1453,7 +1499,7 @@ mod tests {
         let program = "import os, stat\n\
                        assert os.listdir('.') == [], os.listdir('.')\n\
                        assert stat.S_IMODE(os.stat('.').st_mode) == 0o700\n\
-                       assert os.path.basename(os.getcwd()).startswith('ak-verify-')\n";
+                       assert os.path.basename(os.getcwd()).startswith('ik-verify-')\n";
         assert!(run_in_scratch(
             tmp.path(),
             "python3",
@@ -1486,7 +1532,7 @@ mod tests {
         // a plain `false` that leaves nothing behind
         assert!(!run_in_scratch(
             tmp.path(),
-            "ak-no-such-interpreter",
+            "ik-no-such-interpreter",
             "x = 1",
             Duration::from_secs(1)
         ));

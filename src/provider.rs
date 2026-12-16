@@ -21,7 +21,7 @@ use crate::egress::{
     effective_locality, Attempt, AuditSink, DenyReason, EgressRecord, Label, Locality, Outcome,
     Policy, ProviderInfo, Purpose, Verdict,
 };
-use crate::error::AiKitError;
+use crate::error::InferenceKitError;
 use crate::modality::{Output, Request, RequestKind};
 use crate::types::InferenceResponse;
 use async_trait::async_trait;
@@ -166,8 +166,8 @@ impl ChainConfig {
 /// Walk `chain` in order; every hop gets a fresh egress decision. Returns the first reply that ends the chain (a normal answer or a
 /// refusal), or an error if nothing could serve it.
 ///
-/// Errors: [`AiKitError::UnsupportedKind`] if no provider in the chain handles the kind; [`AiKitError::RequiresShareable`] if the only
-/// providers that could were blocked by the egress policy; otherwise [`AiKitError::RemoteBackendError`] with the last error class.
+/// Errors: [`InferenceKitError::UnsupportedKind`] if no provider in the chain handles the kind; [`InferenceKitError::RequiresShareable`] if the only
+/// providers that could were blocked by the egress policy; otherwise [`InferenceKitError::RemoteBackendError`] with the last error class.
 pub async fn run_chain(
     chain: &[Arc<dyn ProviderAdapter>],
     policy: &Policy,
@@ -175,7 +175,7 @@ pub async fn run_chain(
     req: &Request,
     cfg: &ChainConfig,
     sink: &dyn AuditSink,
-) -> Result<(ProviderReply, EgressRecord), AiKitError> {
+) -> Result<(ProviderReply, EgressRecord), InferenceKitError> {
     let (result, record) = run_chain_recorded(chain, policy, label, req, cfg, sink).await;
     result.map(|reply| (reply, record))
 }
@@ -189,7 +189,7 @@ pub async fn run_chain_recorded(
     req: &Request,
     cfg: &ChainConfig,
     sink: &dyn AuditSink,
-) -> (Result<ProviderReply, AiKitError>, EgressRecord) {
+) -> (Result<ProviderReply, InferenceKitError>, EgressRecord) {
     let kind = req.kind();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut remote_hops = 0u32;
@@ -322,14 +322,16 @@ pub async fn run_chain_recorded(
     }
     let outcome = match result {
         Some(reply) => Ok(reply),
-        None if !any_capable => Err(AiKitError::UnsupportedKind {
+        None if !any_capable => Err(InferenceKitError::UnsupportedKind {
             request_kind: kind.as_str().to_string(),
             reason: "no provider in the chain handles this kind".into(),
         }),
-        None if last_error.is_none() && blocked_by_policy => Err(AiKitError::RequiresShareable {
-            request_kind: kind.as_str().to_string(),
-        }),
-        None => Err(AiKitError::RemoteBackendError {
+        None if last_error.is_none() && blocked_by_policy => {
+            Err(InferenceKitError::RequiresShareable {
+                request_kind: kind.as_str().to_string(),
+            })
+        }
+        None => Err(InferenceKitError::RemoteBackendError {
             backend: "chain".into(),
             reason: last_error.map_or("no hop could be tried".to_string(), |e| {
                 e.class().to_string()
@@ -501,7 +503,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert!(
-                    matches!(e, AiKitError::RequiresShareable { .. }),
+                    matches!(e, InferenceKitError::RequiresShareable { .. }),
                     "{model:?} {declared:?}: {e:?}"
                 );
                 assert_eq!(ollama.calls(), 0, "{model:?} {declared:?} was called");
@@ -521,7 +523,10 @@ mod tests {
         let e = run_chain(&chain(&[&ollama]), &other, &label(), &req(), &cfg(), &sink)
             .await
             .unwrap_err();
-        assert!(matches!(e, AiKitError::RequiresShareable { .. }), "{e:?}");
+        assert!(
+            matches!(e, InferenceKitError::RequiresShareable { .. }),
+            "{e:?}"
+        );
         assert_eq!(ollama.calls(), 0);
     }
 
@@ -581,7 +586,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(e, AiKitError::RequiresShareable { .. }), "{e:?}");
+        assert!(
+            matches!(e, InferenceKitError::RequiresShareable { .. }),
+            "{e:?}"
+        );
         assert_eq!(claude.calls(), 0, "a denied provider must never be called");
         let rec = sink.0.lock().unwrap();
         assert_eq!(rec.len(), 1, "a denial is audited");
@@ -627,7 +635,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(claude2.calls(), 0);
         assert!(
-            matches!(e, AiKitError::RemoteBackendError { .. }),
+            matches!(e, InferenceKitError::RemoteBackendError { .. }),
             "the local error is the last real failure: {e:?}"
         );
     }
@@ -677,7 +685,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(e, AiKitError::RemoteBackendError { .. }));
+        assert!(matches!(e, InferenceKitError::RemoteBackendError { .. }));
         assert_eq!(
             (a.calls(), b.calls(), c.calls()),
             (1, 1, 0),
@@ -699,7 +707,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(e, AiKitError::UnsupportedKind { .. }), "{e:?}");
+        assert!(
+            matches!(e, InferenceKitError::UnsupportedKind { .. }),
+            "{e:?}"
+        );
         assert_eq!(embed_only.calls(), 0);
     }
 
@@ -791,7 +802,7 @@ mod tests {
                         assert!(r.is_ok());
                     } else {
                         assert!(
-                            matches!(r, Err(AiKitError::RequiresShareable { .. })),
+                            matches!(r, Err(InferenceKitError::RequiresShareable { .. })),
                             "no call, so the policy refused it: {r:?}"
                         );
                     }

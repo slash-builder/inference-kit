@@ -152,32 +152,32 @@ pub struct DefaultInferenceService;
 impl InferenceService for DefaultInferenceService {
     async fn infer(&self, params: InferenceParams) -> Result<InferenceResponse> {
         params.validate()?;
-        Err(crate::error::AiKitError::Internal {
+        Err(crate::error::InferenceKitError::Internal {
             reason: "DefaultInferenceService is a stub; implement with Candle or TFLite bindings."
                 .to_string(),
         })
     }
 
     async fn load_model(&self, _model_id: &str) -> Result<()> {
-        Err(crate::error::AiKitError::Internal {
+        Err(crate::error::InferenceKitError::Internal {
             reason: "DefaultInferenceService is a stub.".to_string(),
         })
     }
 
     async fn unload_model(&self, _model_id: &str) -> Result<()> {
-        Err(crate::error::AiKitError::Internal {
+        Err(crate::error::InferenceKitError::Internal {
             reason: "DefaultInferenceService is a stub.".to_string(),
         })
     }
 
     async fn cache_stats(&self) -> Result<CacheStats> {
-        Err(crate::error::AiKitError::Internal {
+        Err(crate::error::InferenceKitError::Internal {
             reason: "DefaultInferenceService is a stub.".to_string(),
         })
     }
 
     async fn end_session(&self, _session_id: &SessionId) -> Result<()> {
-        Err(crate::error::AiKitError::Internal {
+        Err(crate::error::InferenceKitError::Internal {
             reason: "DefaultInferenceService is a stub.".to_string(),
         })
     }

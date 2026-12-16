@@ -297,22 +297,22 @@ fn default_max_tokens() -> u32 {
 impl InferenceParams {
     /// Validate parameters.
     pub fn validate(&self) -> crate::Result<()> {
-        use crate::error::AiKitError;
+        use crate::error::InferenceKitError;
 
         if self.model_id.is_empty() {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: "model_id cannot be empty".to_string(),
             });
         }
 
         if self.prompt.is_empty() {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: "prompt cannot be empty".to_string(),
             });
         }
 
         if !(0.0..=2.0).contains(&self.temperature) {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: format!(
                     "temperature must be in range [0.0, 2.0], got {}",
                     self.temperature
@@ -321,13 +321,13 @@ impl InferenceParams {
         }
 
         if !(0.0..=1.0).contains(&self.top_p) {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: format!("top_p must be in range [0.0, 1.0], got {}", self.top_p),
             });
         }
 
         if self.max_tokens == 0 {
-            return Err(AiKitError::InvalidParams {
+            return Err(InferenceKitError::InvalidParams {
                 reason: "max_tokens must be > 0".to_string(),
             });
         }

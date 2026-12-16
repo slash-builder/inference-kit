@@ -48,6 +48,8 @@ pub mod cache;
 pub mod conformance;
 pub mod credentials;
 pub mod egress;
+#[doc(hidden)]
+pub mod env;
 pub mod error;
 pub mod hybrid;
 mod licence;
@@ -93,7 +95,9 @@ pub use backends::CandleInferenceService;
 pub use backends::{describe_cuda_devices, DevicePreference};
 #[cfg(feature = "claude-proxy")]
 pub use backends::{ClaudeProxyConfig, ClaudeProxyInferenceService};
-pub use error::{AiKitError, Result};
+#[allow(deprecated)]
+pub use error::AiKitError;
+pub use error::{InferenceKitError, Result};
 pub use hybrid::{
     classify, ClassPolicy, Decision, HybridInferenceService, Plan, Privacy, RoutePolicy,
     RouteRequest, RouteStats, RouteTrace, Router, TaskClass, Tier, Verifier,

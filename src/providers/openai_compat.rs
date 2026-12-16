@@ -2210,15 +2210,13 @@ mod tests {
     /// contexts: Ollama cuts it to about half and answers normally, and the reply check must refuse it. A short prompt must still be
     /// answered; a prompt of over 8 bytes per context token is refused before it is sent. Dense prompts of the same token length (JSON) are
     /// only printed, not asserted: they are the documented miss.
-    /// `AI_KIT_OLLAMA_MODEL` (default `qwen2.5:7b`) must be installed; `AI_KIT_OLLAMA_CTX` is the context the server runs with (default 4096).
+    /// `INFERENCE_KIT_OLLAMA_MODEL` (default `qwen2.5:7b`) must be installed; `INFERENCE_KIT_OLLAMA_CTX` is the context the server runs with (default 4096).
     #[tokio::test]
     #[ignore = "needs a running Ollama with the model installed"]
     async fn a_real_ollama_cut_prompt_is_refused_when_the_context_is_declared() {
-        let model = std::env::var("AI_KIT_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
-        let url =
-            std::env::var("AI_KIT_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
-        let ctx: u32 = std::env::var("AI_KIT_OLLAMA_CTX")
-            .ok()
+        let model = crate::env::var("OLLAMA_MODEL").unwrap_or_else(|| "qwen2.5:7b".into());
+        let url = crate::env::var("OLLAMA_URL").unwrap_or_else(|| "http://127.0.0.1:11434".into());
+        let ctx: u32 = crate::env::var("OLLAMA_CTX")
             .and_then(|v| v.parse().ok())
             .unwrap_or(4096);
         let mut c = OpenAiCompatConfig::ollama(&model);
@@ -2269,13 +2267,12 @@ mod tests {
         );
     }
 
-    /// Against a REAL local Ollama. `AI_KIT_OLLAMA_MODEL` (default `qwen2.5:7b`) must be installed.
+    /// Against a REAL local Ollama. `INFERENCE_KIT_OLLAMA_MODEL` (default `qwen2.5:7b`) must be installed.
     #[tokio::test]
     #[ignore = "needs a running Ollama with the model installed"]
     async fn a_real_local_ollama_answers_through_the_adapter() {
-        let model = std::env::var("AI_KIT_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
-        let url =
-            std::env::var("AI_KIT_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+        let model = crate::env::var("OLLAMA_MODEL").unwrap_or_else(|| "qwen2.5:7b".into());
+        let url = crate::env::var("OLLAMA_URL").unwrap_or_else(|| "http://127.0.0.1:11434".into());
         let mut c = OpenAiCompatConfig::ollama(&model);
         c.base_url = url;
         let a = OpenAiCompatAdapter::new(c, None, None).unwrap();
@@ -2309,10 +2306,10 @@ mod tests {
         use crate::egress::Locality;
         use crate::planner::{Entry, Filter, PlanRequest, ProviderSet};
         use crate::provider::ScriptedProvider;
-        let model = std::env::var("AI_KIT_OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
+        let model = crate::env::var("OLLAMA_MODEL").unwrap_or_else(|| "qwen2.5:7b".into());
         let mut c = OpenAiCompatConfig::ollama(&model);
         c.base_url =
-            std::env::var("AI_KIT_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+            crate::env::var("OLLAMA_URL").unwrap_or_else(|| "http://127.0.0.1:11434".into());
         let ollama = Arc::new(OpenAiCompatAdapter::new(c, None, None).unwrap());
         let mut cards = ollama.discover_models("2026-10-11").await.unwrap();
         let mut card = cards
@@ -4541,7 +4538,7 @@ mod tests {
             let s = answering(chat_ok("leaked", "stop")).await;
             let (r, recs) = run(local_for(&s, Locality::Device, model), Policy::default()).await;
             assert!(
-                matches!(r, Err(crate::AiKitError::RequiresShareable { .. })),
+                matches!(r, Err(crate::InferenceKitError::RequiresShareable { .. })),
                 "{model:?}: {r:?}"
             );
             assert_eq!(s.received_requests().await.unwrap().len(), 0, "{model:?}");
@@ -4579,7 +4576,7 @@ mod tests {
             .unwrap();
         let (r, _) = run(a, Policy::default()).await;
         assert!(
-            matches!(r, Err(crate::AiKitError::RequiresShareable { .. })),
+            matches!(r, Err(crate::InferenceKitError::RequiresShareable { .. })),
             "{r:?}"
         );
         assert_eq!(s.received_requests().await.unwrap().len(), 0);
@@ -5380,21 +5377,20 @@ mod tests {
     }
 
     /// Against a real OpenAI-compatible server (for example the llama.cpp server or another engine), reached on a loopback address:
-    /// `AI_KIT_LIVE_URL` (default `http://127.0.0.1:8080`), `AI_KIT_LIVE_MODEL` (the model id it serves), `AI_KIT_LIVE_CTX` (the context
-    /// it was started with), `AI_KIT_LIVE_EXPECT` (`fits`, the default, or `failed` for a server set up to run out of memory on a full
+    /// `INFERENCE_KIT_LIVE_URL` (default `http://127.0.0.1:8080`), `INFERENCE_KIT_LIVE_MODEL` (the model id it serves), `INFERENCE_KIT_LIVE_CTX` (the context
+    /// it was started with), `INFERENCE_KIT_LIVE_EXPECT` (`fits`, the default, or `failed` for a server set up to run out of memory on a full
     /// prompt). Prints whether the model reasons when nothing is asked (informational), then requires that reasoning switched off comes
     /// back without reasoning and that the probe's verdict is the expected one.
     #[tokio::test]
     #[ignore = "needs a running OpenAI-compatible server with a reasoning model"]
     async fn a_real_server_honours_reasoning_off_and_the_probe_reports_what_happened() {
-        let url =
-            std::env::var("AI_KIT_LIVE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-        let model = std::env::var("AI_KIT_LIVE_MODEL").expect("AI_KIT_LIVE_MODEL");
-        let ctx: u32 = std::env::var("AI_KIT_LIVE_CTX")
-            .expect("AI_KIT_LIVE_CTX")
+        let url = crate::env::var("LIVE_URL").unwrap_or_else(|| "http://127.0.0.1:8080".into());
+        let model = crate::env::var("LIVE_MODEL").expect("INFERENCE_KIT_LIVE_MODEL");
+        let ctx: u32 = crate::env::var("LIVE_CTX")
+            .expect("INFERENCE_KIT_LIVE_CTX")
             .parse()
             .unwrap();
-        let expect_fit = std::env::var("AI_KIT_LIVE_EXPECT").map_or(true, |v| v != "failed");
+        let expect_fit = crate::env::var("LIVE_EXPECT").is_none_or(|v| v != "failed");
         let question = "What is 17 times 23? Answer with the number only.";
 
         // informational: what the server does when no reasoning setting is sent
