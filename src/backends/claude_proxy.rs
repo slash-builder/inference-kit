@@ -1,56 +1,21 @@
-//! Claude (Anthropic) cloud proxy backend — **experimental, not yet ruled
-//! on, off by default**.
+//! Claude (Anthropic) cloud proxy backend: **experimental, off by default**.
 //!
-//! Implements [`InferenceService`] for real by proxying `infer()` to
-//! Anthropic's public Messages API (`POST /v1/messages`) over HTTPS. No
-//! model weights transit the network — only prompt/completion text — but
-//! that text *is* real user data leaving the household boundary to a
-//! third-party cloud service, which is exactly the scope
-//! `ai-kit-unified-design.md`'s decision memos #2 ("remote fallback scope
-//! ... does it include Quickring cloud hub?") and #9 ("hub relay
-//! authentication") leave open. **Neither memo has a DJ ruling yet.**
+//! Implements [`InferenceService`] by proxying `infer()` to Anthropic's public Messages API
+//! (`POST /v1/messages`) over HTTPS. No model weights transit the network, only prompt and completion text, but that
+//! text *is* user data leaving the machine for a third-party cloud service.
 //!
-//! # Why build this now, if it's unruled
+//! # Data egress: read before enabling
 //!
-//! Apple's Foundation Models framework (as of its WWDC 2026 update) adopts
-//! the same shape this backend follows: a single `LanguageModelSession`-style
-//! call site that can be bound to the on-device model, Apple's own Private
-//! Cloud Compute, or a third-party cloud provider, via a
-//! provider/fallback parameter — with no change to call-site logic. That is
-//! genuinely validating precedent *for the pattern* (trait-based backend
-//! swap, uniform call site) and is why this backend is implemented as "just
-//! another `InferenceService` impl" rather than a special case. It is cited
-//! here as precedent for the *shape*, not copied from — Apple's framework is
-//! Swift/on-device-first and shares no code or wire format with this crate.
+//! Sending prompt text to a third-party API is a real data-egress decision for the application that enables this
+//! feature. Concretely:
 //!
-//! Caveat on that citation: a live web search run as part of building this
-//! backend could not independently corroborate the specific claim that
-//! Apple's Foundation Models framework exposes a documented
-//! provider/fallback parameter naming Anthropic Claude or Google Gemini as
-//! bindable third-party providers (searches surfaced WWDC 2026 coverage of
-//! Apple licensing Google's Gemini model specifically to power Siri, a
-//! narrower and different integration than a general developer-facing
-//! multi-provider framework parameter). Treat the precedent above as the
-//! task's premise, not as independently verified by this implementation —
-//! flagged here rather than silently presented as confirmed fact.
-//!
-//! # Not yet ruled on — do not ship beyond a dev POC without sign-off
-//!
-//! Sending household prompt text to a third-party API is a real data-egress
-//! decision. This is explicitly a `v0.2+`/experimental feature, exactly like
-//! `candle.rs`'s own POC exception to invariant #2 is scoped and flagged.
-//! **A real household-product ship needs a security-engineer/DJ privacy
-//! ruling first** — this backend does not imply that ruling has happened.
-//! Concretely:
-//!
-//! - Off by default: gated behind the `claude-proxy` feature, so default
-//!   `cargo build`/`cargo test`/`cargo clippy` (what Jenkins runs) never
-//!   touch it.
-//! - Inert even when compiled in: [`ClaudeProxyInferenceService::new`]
-//!   fails fast on an empty `api_key`, so simply enabling the feature does
-//!   not cause any prompt to leave the device.
-//! - No audit-trail wiring here (invariant #5 territory) — a real ship needs
-//!   that decided and implemented at the integration layer, not assumed.
+//! - Off by default: gated behind the `claude-proxy` feature, so the default build never touches it.
+//! - Inert even when compiled in: [`ClaudeProxyInferenceService::new`] fails fast on an empty `api_key`, so simply
+//!   enabling the feature does not cause any prompt to leave the device.
+//! - **It bypasses the privacy gate, the egress policy, the spend ledger and the credential sources.** It takes the
+//!   API key as a plain string and sends whatever `infer()` is given, with no audit record. An application that needs
+//!   those controls must use the Anthropic provider adapter (`provider-anthropic`) through `EgressRouter` instead, or
+//!   add them itself around this service.
 //!
 //! # Known limitations (single-shot only, by design)
 //!

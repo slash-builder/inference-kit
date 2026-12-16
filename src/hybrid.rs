@@ -592,7 +592,7 @@ impl HybridInferenceService {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    /// Decide only; run nothing. For `ai-kit-cli route --explain` and for callers that want to
+    /// Decide only; run nothing. For `inference-kit route --explain` and for callers that want to
     /// know whether to delegate before building a prompt.
     pub fn explain(&self, req: &RouteRequest) -> Decision {
         let class = req.class.unwrap_or_else(|| classify(&req.params.prompt));

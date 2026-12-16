@@ -1,37 +1,57 @@
-# AI Kit
+# Inference Kit
 
-**Trait-based local inference orchestration for Hearth household clusters.**
+**Local-first inference orchestration: a model registry, routing with a fail-closed privacy gate, egress control and a spend ledger, with optional Candle backends and cloud provider adapters.**
 
-AI Kit provides a framework-agnostic inference API for Hearth devices. Models are immutable OS resources (shipped signed, verified at boot). Inference is household-scoped with capability gating via Score Kit and observability via Service Kit.
+Inference Kit gives an application one inference API over local models and, only when you opt in, cloud providers. The default build is local-only and sends nothing anywhere. Models are immutable, hash-verified resources. When you opt in to a cloud provider, the privacy gate, the egress policy and the spend ledger apply to calls made through `EgressRouter` (or `run_chain`); see "Cloud features and data egress" for what bypasses them.
+
+## Package and library names
+
+| What | Name |
+|---|---|
+| Cargo package | `slashbuilder-inference-kit` |
+| Library (`use ...`) | `inference_kit` |
+| Command-line binary | `inference-kit` |
+| Environment variables | `AI_KIT_*` (the crate's earlier name; see below) |
+
+Version 0.2.0 is the first public release. The crate was developed privately under the name "AI Kit" before it was published; two traces of that name remain in the public API and are kept for now: the error type `AiKitError` and the `AI_KIT_*` environment variables (`AI_KIT_DEVICE`, `AI_KIT_MODEL_DIR` and so on). Renaming them is a breaking change and is planned before 1.0; see `CHANGELOG.md`.
 
 ## Status
 
-**MVP (v0.1)** — Design complete, implementation in progress.
+**Pre-1.0.** The API is still moving; read `CHANGELOG.md` before upgrading.
 
-- ✅ Unified design doc (`context/projects/ai-kit-unified-design.md`)
-- ✅ Decision memos for DJ ruling (`context/ai-kit-decision-memos.md`)
-- ✅ Core trait definition (this repo)
-- ✅ Model registry (real YAML catalog loading)
-- ✅ Candle integration — **local dev POC** (see "Local Dev Inference (POC)" below); not the full MVP integration (no Storage Kit, Device Kit hints, or Score Kit wiring yet)
-- ✅ NVIDIA GPU (CUDA) support for the Candle backend — opt-in `cuda` feature, **POC** (see "GPU (CUDA) — POC" below)
-- ⏳ Message Kit transport (blocked on proto finalization)
-- ⏳ Storage Kit integration (blocked on storage-kit v2)
+- Core trait definition and model registry (YAML catalog loading, BLAKE3-verified files)
+- Candle integration, **local dev POC** (see "Local Dev Inference (POC)" below)
+- NVIDIA GPU (CUDA) support for the Candle backend: opt-in `cuda` feature, **POC** (see "GPU (CUDA) — POC" below)
+- Egress policy, credential sources, spend ledger and provider adapters: **opt-in cloud features** (see "Cloud features and data egress" below)
+- Not yet: message transport and storage integration
+
+## Cargo features
+
+`default = []`: the default build is the core crate only, and compiles no model backend and no network client.
+
+| Feature | What it adds |
+|---|---|
+| `candle` | Candle backends for text, image and embedding requests (CPU). Umbrella for `text`, `image`, `embedding` |
+| `cuda` | NVIDIA GPU for the Candle backends; needs a CUDA toolkit at build time |
+| `provider-anthropic`, `provider-gemini`, `provider-openai-compat` | Provider adapters (cloud APIs, or any local OpenAI-compatible server such as Ollama or llama.cpp) |
+| `claude-proxy` | `ClaudeProxyInferenceService`: proxies `infer()` to Anthropic's Messages API (experimental) |
+| `conformance` | The provider conformance suite, for adapters written outside this crate |
+
+**Toolchain notes for the `candle` feature.** The crate's minimum supported Rust version (1.89) covers the default build and the provider features. The `candle` feature builds on that version on aarch64 (for example Apple silicon), but **on x86-64 it needs Rust 1.94 or newer**: `candle-core` 0.11.1 calls `core::arch::x86_64::__cpuid_count` without an `unsafe` block, which earlier compilers reject (tested: 1.89 to 1.93 fail, 1.94.1 builds). On **aarch64 Linux**, `gemm-f16` 0.19.0 (a Candle dependency) needs the fp16 CPU feature enabled at build time, or compilation stops with `instruction requires: fullfp16`: build with `RUSTFLAGS="-C target-feature=+fp16"` (the CPU must support it at run time; Apple silicon already does). Both are upstream issues; CI works around them as above.
 
 ## Design Principles
 
-1. **Models are OS resources** — shipped signed in the image, immutable post-deploy.
-2. **No weights over network (MVP)** — local-only; cloud fallback is v0.2+ feature.
-3. **Trait-based API** — dual-layer (Rust trait + Message Kit binding).
-4. **KV cache isolation** — per-session, never reused cross-app.
-5. **Audit trail immutable** — kernel audit daemon or separate store.
-6. **Score Kit gates capability** — authorization at call boundary.
-7. **Versions lock at install** — no auto-upgrade; rebuild required.
-8. **Inference-only** — no training, fine-tuning, or backprop.
+1. **Models are immutable resources**: referenced by catalog entry and verified by BLAKE3 hash on load.
+2. **No weights over the network at runtime**: the only download is the developer script `scripts/fetch-model.sh`.
+3. **Trait-based API**: callers see `InferenceService`, never a framework type.
+4. **KV cache isolation**: per session, never reused across callers.
+5. **Private by default** in the router: through `EgressRouter`, `HybridInferenceService` and `MultiHybridService`, content never reaches a cloud tier unless the caller marks it shareable.
+6. **Inference only**: no training, fine-tuning or backpropagation.
 
 ## Quick Start
 
 ```rust
-use ai_kit::{InferenceService, InferenceParams};
+use inference_kit::{InferenceService, InferenceParams};
 
 let service: Box<dyn InferenceService> = todo!(); // Bind to Candle/TFLite
 
@@ -52,27 +72,27 @@ println!("Completion: {}", response.completion);
 
 ## Local Dev Inference (POC)
 
-**This is a deliberate, documented exception to invariant #2** ("no weights
-over network"). Production models ship signed in the OS image and are never
-fetched at runtime. For local development — testing the trait, the registry,
-the cache, and now a real inference backend without BenixOS, Storage Kit, or
-an OS image — `--features candle` adds a `CandleInferenceService` backend
-that downloads a small quantized model from Hugging Face onto your dev
-machine. That download only ever happens via `make fetch-model`, is gitignored
-(`dev-models/`), and is never part of any production build or boot path.
+**This is a deliberate, documented exception to "no weights over the network".**
+A production deployment ships signed models with its image and never fetches
+them at runtime. For local development — testing the trait, the registry,
+the cache, and a real inference backend without a model store — `--features
+candle` adds a `CandleInferenceService` backend, and `scripts/fetch-model.sh`
+downloads a small quantized model from Hugging Face onto your dev machine. That
+download only ever happens when you run the script, is gitignored (`dev-models/`),
+and is never part of a library build or a runtime path.
 
 ```bash
-make fetch-model                 # downloads TinyLlama-1.1B-Chat (GGUF, ~700MB) into dev-models/
+./scripts/fetch-model.sh         # downloads TinyLlama-1.1B-Chat (GGUF, ~700MB) into dev-models/
 cargo build --features candle
-cargo run --features candle --bin ai-kit-cli -- infer \
+cargo run --features candle --bin inference-kit -- infer \
     --model tinyllama --prompt "What is the capital of France?"
 ```
 
-Without `--features candle`, `ai-kit-cli infer` still builds and runs — it
+Without `--features candle`, `inference-kit infer` still builds and runs — it
 exits with a message telling you to rebuild with the feature, rather than
-failing to compile. `ai-kit-cli hash <path>` and `cache-stats` work either way.
+failing to compile. `inference-kit hash <path>` and `cache-stats` work either way.
 
-**Known POC limitations** (see `AGENT.md` for the full list): each `infer()`
+**Known POC limitations:** each `infer()`
 call runs a fresh generation — there's no cross-call transformer KV-cache
 reuse at the Candle level (`KvCacheManager` still tracks session bookkeeping/
 TTL, just not real tensor state); CPU-only, no CUDA/Metal; single small model,
@@ -88,9 +108,9 @@ The Candle backend runs on an NVIDIA GPU behind the opt-in `cuda` feature. Nothi
 source ~/.local/cuda-13.2-pip/env.sh           # (skip both lines if `nvcc` is already on your PATH)
 
 cargo build --release --features cuda          # ~6 min first time (compiles Candle's CUDA kernels)
-./target/release/ai-kit-cli devices            # cpu, cuda:0 NVIDIA GeForce RTX 3060, 11.6/12.5 GB free
-./target/release/ai-kit-cli infer --model tinyllama --prompt "Say hello" --device cuda
-./target/release/ai-kit-cli bench --model tinyllama --prompt-file p.txt --device cuda --max-tokens 64
+./target/release/inference-kit devices            # cpu, cuda:0 NVIDIA GeForce RTX 3060, 11.6/12.5 GB free
+./target/release/inference-kit infer --model tinyllama --prompt "Say hello" --device cuda
+./target/release/inference-kit bench --model tinyllama --prompt-file p.txt --device cuda --max-tokens 64
 ```
 
 `--device` (or `AI_KIT_DEVICE`) takes `cpu` (default), `cuda`, `cuda:N` or `auto`. In code:
@@ -99,10 +119,10 @@ cargo build --release --features cuda          # ~6 min first time (compiles Can
 **It fails hard, it does not fall back.** An explicit `cuda`/`cuda:N` that is missing, or not compiled in, makes
 `load_model` return an error that says what to fix. A model that does not fit in the GPU's *free* memory (file size + 15%,
 at least 384 MB, and never below the catalog's `vram_required_mb`) returns `InferenceOom` **before the file is read**; there is no spill
-to the CPU and no smaller quantisation (invariant "fail hard on OOM"). Only `auto` chooses (CUDA 0 if usable, else CPU), and the
+to the CPU and no smaller quantisation (by design: fail hard on OOM). Only `auto` chooses (CUDA 0 if usable, else CPU), and the
 choice stays visible through `device_of`.
 
-**Measured** (RTX 3060 12 GB, Ryzen 5 2400G, Llama-3.2-3B Q4_K_M, greedy, model loaded once and warmed up; `ai-kit-cli bench`):
+**Measured** (RTX 3060 12 GB, Ryzen 5 2400G, Llama-3.2-3B Q4_K_M, greedy, model loaded once and warmed up; `inference-kit bench`):
 
 | | CPU (`--device cpu`) | GPU (`--device cuda`) | llama.cpp on the same GPU (Ollama) |
 |---|---|---|---|
@@ -130,15 +150,15 @@ request at a time per model. Candle clears its KV cache whenever a forward pass 
 
 **Still not done** (read before relying on it):
 - One GPU, one model at a time per device: there is no accounting of VRAM across several loaded models, so loading a second can fail with `InferenceOom`.
-- Requests for one model are serialised; there is no batching and no GPU test in CI (the Jenkins agents have no GPU), so the feature is lint-checked on a dev box only.
+- Requests for one model are serialised; there is no batching and no GPU test in CI (CI runners have no GPU), so the feature is lint-checked on a dev box only.
 - Still the POC's `quantized_llama` loader, so only plain-Llama GGUF models load (not Qwen3.5+, Gemma 4, Mistral 3). GPU support does not change that.
 - A finished request's key/value tensors stay in VRAM until the next request overwrites them. Needs a security review before this serves more than one principal (invariant: KV isolation per session).
 - The CPU POC's other limits remain: one chat template ("zephyr"), end-of-sequence looked up as `</s>`, fixed sampler seed.
 
-## Hybrid local/cloud routing — POC (not ruled on)
+## Hybrid local/cloud routing — POC
 
-`HybridInferenceService` (`src/hybrid.rs`) wraps a local `InferenceService` and an optional cloud one behind a `Router`. It is the *mechanism* for the
-locked "local-first with cloud fallback; never local-only, never cloud-first" invariant. Cloud use itself is deferred (v0.2) and the Claude proxy is unruled,
+`HybridInferenceService` (`src/hybrid.rs`) wraps a local `InferenceService` and an optional cloud one behind a `Router`. It is the *mechanism* for a
+"local-first with cloud fallback; never cloud-first" policy. Cloud use is opt-in and the Claude proxy is experimental,
 so this is a dev POC: nothing talks to a network from this module, the cloud side is optional, and the safe behaviour is the default.
 
 **Rules, in order.** (1) *Privacy gate, fail closed:* a request is `Private` unless the caller says `Shareable`; private content never reaches the cloud, not first,
@@ -148,19 +168,19 @@ tier goes first and whether to **cascade**: run locally, check the answer with a
 cloud only if the check fails. The plain `infer()` path has no hints, so it is local-only.
 
 ```bash
-ai-kit-cli route --explain --batch requests.jsonl --cloud-cmd x --policy policy.yaml       # decisions only, loads nothing
-ai-kit-cli route --batch requests.jsonl --device cuda --cloud-cmd 'claude -p --model haiku ...'   # run (cloud = any command reading stdin; dev only)
+inference-kit route --explain --batch requests.jsonl --cloud-cmd x --policy policy.yaml       # decisions only, loads nothing
+inference-kit route --batch requests.jsonl --device cuda --cloud-cmd 'claude -p --model haiku ...'   # run (cloud = any command reading stdin; dev only)
 ```
 
-**What it bought, measured** (76 tasks, real recorded outcomes for three local and three Claude tiers, replayed under each policy; `docs` of the study in the studio vault):
+**What it bought, measured** (76 tasks, real recorded outcomes for three local and three Claude tiers, replayed under each policy; the study itself is not published):
 
-| local tier | all local | all Claude | Courier tasks private, cascade with cheap verifiers | same, with tests as verifier |
+| local tier | all local | all Claude | tasks marked private, cascade with cheap verifiers | same, with tests as verifier |
 |---|---|---|---|---|
 | 3B (the only model Candle loads) | 71% | 99% (76 cloud calls) | 84% (10 calls) | 91% (15 calls; 25 with a class table) |
 | 12B | 95% | 99% | **97% (2 calls)** | 99% (3 calls) |
 
 With the 3B tier the router matters a great deal (code 2/10, hard code 1/6, usable SVG 0/3 locally); with a 12B-class tier almost everything stays local and the cloud is a safety net for ~3% of work.
-Making household data private costs the 3B tier 8 points of accuracy and the 12B tier almost none. A cascade only catches *detectable* failures: a JSON check cannot see a wrong label.
+Marking household data private costs the 3B tier 8 points of accuracy and the 12B tier almost none. A cascade only catches *detectable* failures: a JSON check cannot see a wrong label.
 
 **Known limits.** The classifier is a few keyword rules (81/82 on the study prompts, which it was written against, so optimistic). Verifiers check constraints, not quality. Cloud use is counted in calls and tokens, not priced.
 No audit wiring yet (`RouteTrace` carries the data). Raster images are only *delegated*; there is no image service.
@@ -184,16 +204,16 @@ never happens when image generation is not in the granted set, so a text-only ca
 |---|---|---|---|
 | text generation | yes | Candle, plain-Llama GGUF (CPU/CUDA) | Claude (dev adapter; proxy unruled) |
 | **image generation** | yes | **Candle: `z_image` (Z-Image-Turbo, Apache-2.0, the default) and `sd_turbo` (development only)** | none (Claude cannot make raster images) |
-| **embeddings** | yes | **Candle BERT, e.g. all-MiniLM-L6-v2 (384-d)** | none, by design (household files are private) |
+| **embeddings** | yes | **Candle BERT, e.g. all-MiniLM-L6-v2 (384-d)** | none, by design (household files are private by default) |
 | image understanding | yes | none | none wired (a Claude backend could declare it) |
 | speech-to-text | yes | none | none |
 
 **Cargo features.** `candle` is the umbrella and means what it always did. To leave kinds out: `text`, `image` and `embedding` (each on top of `candle-base`, the shared device/VRAM/verification code); `cuda` implies `candle`.
 
 ```bash
-ai-kit-cli imagine --catalog catalog.yaml --prompt "a watercolor of a misty cottage" --seed 7 --out cottage.png --device cuda   # no --model: the catalog's default
-ai-kit-cli embed   --catalog catalog.yaml --model minilm --query "who is the vet?" --text "Trash is Tuesday" --text "The vet is Dr. Okafor"
-ai-kit-cli route   --catalog catalog.yaml --batch mixed.jsonl --local-model llama32-3b --image-model default --embed-model minilm --device cuda --cloud-cmd '...'
+inference-kit imagine --catalog catalog.yaml --prompt "a watercolor of a misty cottage" --seed 7 --out cottage.png --device cuda   # no --model: the catalog's default
+inference-kit embed   --catalog catalog.yaml --model minilm --query "who is the vet?" --text "Trash is Tuesday" --text "The vet is Dr. Okafor"
+inference-kit route   --catalog catalog.yaml --batch mixed.jsonl --local-model llama32-3b --image-model default --embed-model minilm --device cuda --cloud-cmd '...'
 ```
 `route --batch` lines take `"kind": "text_generation" | "image_generation" | "embedding" | "speech_to_text" | "image_understanding"`. `--explain` shows every decision without loading a model.
 
@@ -218,12 +238,12 @@ A 6B diffusion transformer, a Qwen3-4B text encoder and a 16-channel VAE (Apache
 (1) **streaming the text encoder one layer at a time** (`zimage_text.rs`), (2) keeping the Q4_K_M GGUF's K-quant tensors **quantized on the GPU** and dequantizing **one block at a time**, with the small dense bf16 tensors in host RAM, and (3) a **tiled VAE decode** above 768x768.
 It follows the diffusers `ZImagePipeline` exactly, including that the caption's pad tokens are attended to (Candle's own `forward` masks them, which differs from diffusers by up to 28% per step; this backend has its own forward). A catalog entry has the GGUF as the main file and `text_encoder_0..2` (bf16 safetensors shards), `vae` and `tokenizer` as extra files; width and height must be multiples of 16; `guidance_scale` is ignored (Turbo).
 
-**Measured** (RTX 3060 12 GB, weights loaded per request, 8-9 steps): 512x512 about 22 s with ~4.5 GB peak above idle; 768x448 about 24 s; 1024x1024 about 75 s with ~6.6 GB. Together with the 3B text model the Courier demo peaks at 9.4 GB of 11.6.
+**Measured** (RTX 3060 12 GB, weights loaded per request, 8-9 steps): 512x512 about 22 s with ~4.5 GB peak above idle; 768x448 about 24 s; 1024x1024 about 75 s with ~6.6 GB. Together with the 3B text model, the pair peaks at 9.4 GB of 11.6.
 Checked against diffusers on the same GGUF: one step differs by 2-8%, which is bf16 rounding (an f32 control is as far from diffusers as bf16 is). Free-running images from the same noise are the same scene with different details.
 `sd-turbo` for comparison: ~1.4 s per image, much lower quality. The whole sd-turbo stack (3B + `sd-turbo` + MiniLM) peaks about 9.8 GB above idle.
 
 **Read before relying on it.**
-- **Licence:** `stabilityai/sd-turbo` is under Stability AI's non-commercial research licence (development only, guarded above). Z-Image-Turbo and its GGUF conversion, the Qwen3 encoder and the VAE still need a studio licence review before anything ships.
+- **Licence:** `stabilityai/sd-turbo` is under Stability AI's non-commercial research licence (development only, guarded above). Z-Image-Turbo and its GGUF conversion, the Qwen3 encoder and the VAE still need a licence review by whoever ships them.
 - Weights load per request (most of the 22 s): no residency policy yet. One image per request; no img2img, inpainting, LoRA or batching. Attention is the plain matmul-softmax form, so activation memory grows quickly with size.
 - Reproducibility: the seed fixes the starting noise on every device. Z-Image uses no per-step noise, so a seed reproduces an image exactly. `sd-turbo` also seeds its sampler noise on CUDA only; on the CPU only `steps = 1` is exactly reproducible.
 - No audio or vision backend yet (the contract and the honest errors are in place). Output sanity checks (`OutputCheck::Sane`) catch blank or wrong-size images and malformed embeddings, not poor quality.
@@ -250,31 +270,36 @@ let probe = adapter.probe_context().await;                        // once, after
 assert_eq!(probe.verdict, ProbeVerdict::Fits);
 ```
 
-## Cloud Proxy Inference — Claude/Anthropic (experimental, not yet ruled on)
+## Cloud features and data egress
 
-**This is explicitly a `v0.2+` feature, off by default, and not yet blessed
-for a real household product.** `ai-kit-unified-design.md`'s decision memos
-#2 ("remote fallback scope — does it include Quickring cloud hub?") and #9
-("hub relay authentication") are both still open — no DJ ruling. Sending
-prompt text (not model weights) to a third-party cloud API is a real
-data-egress decision that needs a security-engineer/DJ privacy ruling before
-this goes beyond a dev POC, exactly the same caveat this repo already
-applies to Candle's network-fetch-at-dev-time exception above.
+Four cargo features can send prompt text to a third party: `claude-proxy`, `provider-anthropic`, `provider-gemini` and
+`provider-openai-compat` (the last is local when pointed at Ollama or a llama.cpp server, and a cloud call when pointed at a SaaS gateway).
+All are off by default and each is inert without an explicit credential. The controls below apply **when calls go through `EgressRouter` or `run_chain`** (the supported path). Two things **bypass** them:
+
+- **`ClaudeProxyInferenceService`** (`claude-proxy`) takes a raw API key string and has no privacy gate, no policy check, no spend ledger, no credential source and no audit record.
+- **Calling `ProviderAdapter::call` directly** on an adapter skips the policy and privacy checks (they run only inside `run_chain` and `EgressRouter`); the adapter's own ledger, credential source and size limits still apply.
+
+The controls:
+
+- **Privacy gate, fail closed.** A request is private unless the caller says it may be shared; private content never reaches a cloud tier.
+- **Egress policy** (`egress`): which provider may receive which class of content about whom, decided before anything is sent; the default policy allows nothing.
+- **Credentials** (`credentials`): the credential sources used by the provider adapters read a file with owner-only permissions (or a systemd credential), never the environment, argv or a config file. (`ClaudeProxyInferenceService` is outside this: you hand it the key as a string, and the example below reads it from an environment variable.) A `Secret` has no `Display` and a redacted `Debug`; errors carry the credential's name, never its content.
+- **Spend ledger** (`budget`): held by each provider adapter built with a budget: a reservation before each call, settled from the reply's usage, against a total budget and an optional rolling 24-hour cap. The ledger never reads a clock or the network. A call whose cost is unknown is charged at the worst case, never at zero.
+- **Bounded replies.** Provider replies are read up to 1 MiB and a malformed reply is an error, never an empty answer.
+
+You still decide whether sending content to a given third party is acceptable for your application and your users; this crate gives you the controls, not the decision.
+
+### Cloud Proxy Inference — Claude/Anthropic (experimental)
 
 `--features claude-proxy` adds `ClaudeProxyInferenceService`, a second
 `InferenceService` implementation that proxies `infer()` to Anthropic's
 Messages API (`POST /v1/messages`) instead of running local Candle
-inference — same trait, same call site, no change to caller code. This
-mirrors the pattern Apple's Foundation Models framework adopted at WWDC
-2026 (a single `LanguageModelSession`-style call site bindable to on-device,
-Private Cloud Compute, or a third-party provider via a provider/fallback
-parameter) — cited here as precedent for the *shape*, not copied from. See
-`src/backends/claude_proxy.rs`'s module doc for the full caveat, including a
-note that a live web search during this backend's development could not
-independently corroborate the specific Apple/Anthropic/Gemini framework
-claim beyond WWDC 2026 coverage of Gemini-powered Siri.
+inference — same trait, same call site, no change to caller code. Sending
+prompt text (not model weights) to a third-party cloud API is a data-egress
+decision for the application that enables it. See
+`src/backends/claude_proxy.rs`'s module doc for the full caveats.
 
-Even with the feature compiled in, this backend is inert without an
+This backend bypasses the privacy gate, the policy, the ledger and the credential sources (see above); for those controls use `provider-anthropic` through `EgressRouter`. Even with the feature compiled in, it is inert without an
 explicit API key — `ClaudeProxyInferenceService::new` fails fast on an empty
 key, so enabling the feature alone cannot send anything anywhere.
 
@@ -284,7 +309,7 @@ cargo build --features claude-proxy
 ```
 
 ```rust
-use ai_kit::{ClaudeProxyConfig, ClaudeProxyInferenceService, InferenceService};
+use inference_kit::{ClaudeProxyConfig, ClaudeProxyInferenceService, InferenceService};
 
 let service = ClaudeProxyInferenceService::new(ClaudeProxyConfig {
     api_key: std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY not set"),
@@ -298,80 +323,16 @@ conversation — each `infer()` call is one independent request/response, and
 `quantization` in the response is always the literal `"n/a (cloud proxy)"`
 since there's no local weight file to quantize.
 
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│  Household Hearth Cluster                               │
-├─────────────────────────────────────────────────────────┤
-│                                                           │
-│  App (Pi5, embedded)                                    │
-│  ├─ Trait call: ai_kit::infer("llama2-7b", prompt)  │
-│  └─ In-process, RO mmap, 1–10ms                        │
-│                                                           │
-│  ┌────────────────────────────────────────────┐        │
-│  │  AI Kit Service (Trait + Message Kit)      │        │
-│  ├────────────────────────────────────────────┤        │
-│  │ • Model Registry (catalog.yaml, YAML)      │        │
-│  │ • Inference Engine (trait-based)           │        │
-│  │ • Model Cache (RO mmap, per-model)         │        │
-│  │ • KV Cache (per-session, LRU)              │        │
-│  │ • Message Kit Binding (async fallback)     │        │
-│  └────────────────────────────────────────────┘        │
-│         ↓           ↓            ↓          ↓           │
-│         │           │            │          │           │
-│      ┌──┴───┐  ┌────┴──┐  ┌─────┴──┐  ┌────┴────┐     │
-│      │      │  │       │  │        │  │         │      │
-│   Storage Kit Score Kit Service Kit Spec Kit Device Kit │
-│   (models)  (caps, rate) (metrics) (conformance) (vRAM) │
-│                                                           │
-└─────────────────────────────────────────────────────────┘
-```
-
 ## Modules
 
-- **`types.rs`**: Core data types (ModelMetadata, InferenceParams, SessionId, etc).
-- **`error.rs`**: Error types (map to Hearth ErrorCode).
-- **`service.rs`**: `InferenceService` trait (frozen ABI).
-- **`registry.rs`**: Model discovery from OS catalog.
-- **`cache.rs`**: Model cache (RO mmap) + KV cache (per-session).
-
-## Decision Memos & Open Questions
-
-AI Kit v0.1 has 10 open design questions pending DJ's ruling:
-
-1. **Capability gating**: Direct Score Kit call or trust Hearth boundary?
-2. **Remote fallback scope**: Cumulus-only (MVP) or cloud hub?
-3. **Pre-load strategy**: Lazy-load default or pre-load all?
-4. **Audit backend**: Kernel daemon, Service Kit, or separate DB?
-5. **Model source of truth**: /usr/share/models/ or Storage Kit?
-6. **Fine-tuning lock**: Explicit gate or implicit (no API)?
-7. **Quantization fallback**: Auto-downgrade, fail, or remote?
-8. **TPM attestation**: Skip MVP or require?
-9. **Hub relay auth**: Hearth token or separate credential?
-10. **KV cache key**: app_id+session_id or session_id alone?
-
-See `context/ai-kit-decision-memos.md` for details.
-
-## Integration Roadmap
-
-### Q4 2026 (MVP)
-- Core trait + in-process sync
-- Lazy-load by default
-- Candle + TFLite bindings (optional)
-- Score Kit capability grants
-- Service Kit observability
-- Spec Kit conformance gate
-
-### Q1 2027 (v2)
-- Pre-load optimization for Cumulus
-- Message Kit async fallback (Pi5 → Cumulus over Hearth)
-- Quantization selection hints
-
-### Q2+ 2027 (v3+)
-- Cloud hub relay (federation)
-- TPM attestation (optional)
-- Fine-grained privacy controls
+- **`types.rs`**: core data types (`ModelMetadata`, `InferenceParams`, `SessionId`, and so on).
+- **`error.rs`**: error types.
+- **`service.rs`**: the `InferenceService` trait.
+- **`registry.rs`**: the model registry (YAML catalog, BLAKE3-verified files, licence guard).
+- **`cache.rs`**: model cache (read-only mmap) and per-session KV cache bookkeeping.
+- **`modality.rs`, `routed.rs`, `hybrid.rs`, `planner.rs`, `router.rs`**: request kinds, routing and planning across local and cloud tiers.
+- **`egress.rs`, `credentials.rs`, `budget.rs`, `provider.rs`, `providers/`**: the opt-in cloud layer.
+- **`backends/`**: the Candle backends (feature-gated) and the Claude proxy.
 
 ## Development
 
@@ -379,28 +340,18 @@ See `context/ai-kit-decision-memos.md` for details.
 cargo build
 cargo test
 cargo fmt
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
-## Related Repos
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the feature sets CI builds and the rules for pull requests. The minimum supported Rust version is 1.89.
 
-- **Message Kit**: Protocol envelopes for async fallback (IPC over Hearth)
-- **Storage Kit**: Model artifact persistence, BLAKE3 hashing, dedup
-- **Score Kit**: Capability grants (rate limiting, SLA tracking)
-- **Service Kit**: Observability bridge (metrics, logging)
-- **Spec Kit**: Conformance validation (model shape validation in CI)
-- **Device Kit**: vRAM queries, quantization hints per hardware profile
-- **Substrate Kit**: Sidecar deployment (separate process for shared inference)
+## Related Kits
+
+Inference Kit is part of the SlashBuilder Kit ecosystem and is meant to sit beside:
+
+- **Message Kit** ([`slashbuilder-message-kit`](https://crates.io/crates/slashbuilder-message-kit)): protocol envelopes and the local bus (not yet wired in here).
+- **Storage Kit**: model artifact persistence (not yet wired in here).
 
 ## License
 
-Apache 2.0 (SlashBuilder open infrastructure standard).
-
-## References
-
-- **Unified design**: `context/projects/ai-kit-unified-design.md`
-- **Decision memos**: `context/ai-kit-decision-memos.md`
-- **Tensions & questions**: `context/ai-kit-tensions-and-questions.md`
-- **Locked invariants**: `context/ai-kit-locked-invariants.md`
-- **Kit model reference**: `context/kit-model.md` (in cross-repo-context)
-- **Threat model** (security sketch): `context/projects/ai-kit-threat-model.md`
+Apache-2.0. See [LICENSE](LICENSE).

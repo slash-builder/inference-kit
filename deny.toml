@@ -1,4 +1,4 @@
-# cargo-deny policy for inference-kit (from the studio template). Standard: context/rust-and-crates-io-standard.md
+# cargo-deny policy for a public SlashBuilder Kit.
 [graph]
 all-features = true
 
@@ -8,10 +8,8 @@ yanked = "deny"            # a dependency that was yanked is a build we should n
 # Vulnerabilities and yanked crates are always errors. A crate flagged "unmaintained" is tracked debt: it is an
 # error here until the Kit lists it below WITH a reason and a review date, so it can never be silently ignored.
 ignore = [
-  { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained proc-macro) via gemm via candle-core; upstream's choice. Review 2026-11-19; drop when candle moves off it." },
-  { id = "RUSTSEC-2026-0367", reason = "zip 8.6.0 via candle-core: only ZipArchive::new is called to read model entries (pickle.rs, npy.rs); extract() is never used. Review 2026-11-19; fixed in zip >= 9, needs a candle bump." },
-  { id = "RUSTSEC-2026-0368", reason = "same as RUSTSEC-2026-0367 (ZipStreamReader/ZipArchive::extract only)." },
-  { id = "RUSTSEC-2026-0369", reason = "same as RUSTSEC-2026-0367 (ZipArchive::extract only)." },
+  { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained proc-macro) via gemm via candle-core; upstream's choice. Review 2027-01-16; drop when candle moves off it." },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is flagged unmaintained (no vulnerability). It is used for two RFC 3339 timestamps (`Utc::now().to_rfc3339()`) and nothing else; replace it with `time` or std before 1.0. Review 2027-01-16." },
 ]
 
 [licenses]

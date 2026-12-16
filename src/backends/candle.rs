@@ -6,7 +6,7 @@
 //! Llama implementation, and fills every [`InferenceResponse`] field with
 //! genuine values (real token counts, real wall-clock timing).
 //!
-//! # POC-only exception to invariant #2
+//! # POC-only exception to "no weights over the network"
 //!
 //! Model weights are fetched over the network by `scripts/fetch-model.sh`
 //! for local developer-machine testing (see README "Local Dev Inference
@@ -15,14 +15,14 @@
 //! a production backend reading `/usr/share/models/` would. The network
 //! fetch is a dev-setup-time concern, not a runtime one.
 //!
-//! # Known POC limitations (see `AGENT.md` for the full list)
+//! # Known POC limitations
 //!
 //! - CPU by default. NVIDIA GPU via the opt-in `cuda` feature and
 //!   [`DevicePreference`] (see below); no Metal.
 //! - Single small model family verified (plain Llama architecture, e.g.
 //!   TinyLlama) — not the full model-catalog / quantization-fallback story.
-//! - Not wired to Storage Kit, Device Kit, or Score Kit.
-//! - See [`LoadedCandleModel`] for the KV-cache-across-calls limitation,
+//! - Not wired to a model store or a capability service.
+//! - See `LoadedCandleModel` for the KV-cache-across-calls limitation,
 //!   which is deliberate and documented there, not an oversight.
 
 use crate::backends::common::{check_vram, device_for, DevicePreference};
@@ -60,7 +60,7 @@ use tokenizers::Tokenizer;
 /// weights now live in a `Mutex` and requests for one model are serialised.
 /// A finished request's key/value tensors stay in memory (VRAM on a GPU) until
 /// the next request overwrites them; that residue is the one thing a
-/// security review should look at (see AGENT.md).
+/// security review should look at.
 struct LoadedCandleModel {
     weights: Mutex<ModelWeights>,
     tokenizer: Tokenizer,
@@ -329,7 +329,7 @@ impl InferenceService for CandleInferenceService {
         // Bookkeeping only (session TTL/lookup) — not real per-app privacy
         // isolation. That's a known, pre-existing gap in cache.rs
         // (KvCacheManager is keyed by SessionId alone, not app_id+session_id),
-        // out of scope for this POC. See cache.rs module doc + AGENT.md.
+        // out of scope for this POC. See the cache.rs module doc.
         {
             let mut kv = self.kv_cache.lock().map_err(|_| AiKitError::Internal {
                 reason: "kv-cache lock poisoned".to_string(),

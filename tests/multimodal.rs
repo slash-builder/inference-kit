@@ -6,14 +6,14 @@
 //!    wrong kind, a file that does not match its catalog hash, bad parameters and the wrong request kind must each give a
 //!    specific, typed error and never touch a backend.
 //! 2. **`#[ignore]`d, need weights**: real images and real embeddings. Point `AI_KIT_MM_CATALOG` at a catalog with an
-//!    `sd-turbo` (image) and a `minilm` (embedding) entry (see `make_multimodal_catalog.py` in the studio vault):
+//!    `sd-turbo` (image) and a `minilm` (embedding) entry (a catalog like the one `scripts/fetch-model.sh` writes, with those two entries added):
 //!
 //!      AI_KIT_MM_CATALOG=/tmp/ak-models-mm/catalog.yaml cargo test --release --features cuda --test multimodal -- --ignored --test-threads=1
 
 #![cfg(feature = "candle")]
 
-use ai_kit::routed::TierBackend;
-use ai_kit::{
+use inference_kit::routed::TierBackend;
+use inference_kit::{
     AiKitError, CandleEmbeddingService, CandleImageService, CandleInferenceService,
     DevicePreference, EmbeddingParams, ImageGenParams, InferenceParams, InferenceService,
     MultiHybridService, Output, OutputCheck, Request, RequestKind, RequestService, RoutePolicy,
@@ -232,7 +232,7 @@ async fn a_real_image_is_a_real_png_of_the_requested_size_and_is_reproducible() 
         other => panic!("{other:?}"),
     };
     let a = get(svc.handle(mk(11)).await.unwrap());
-    assert_eq!(ai_kit::modality::png_dims(&a.png), Some((512, 512)));
+    assert_eq!(inference_kit::modality::png_dims(&a.png), Some((512, 512)));
     assert!(a.pixel_stddev > 10.0, "flat image: {}", a.pixel_stddev);
     assert!(OutputCheck::Sane
         .check(&mk(11), &Output::Image(a.clone()))
@@ -267,7 +267,7 @@ async fn real_embeddings_rank_the_right_note_first_and_are_unit_length() {
         "Guest wifi network is LakeHouse-Guest",
         "Trash pickup is Tuesday morning",
         "Biscuit the dog gets food at 7am and the vet is Dr. Okafor on Mill Road",
-        "The router admin page is at 192.168.1.1",
+        "The router admin page is at 10.0.1.1",
     ];
     let mut inputs: Vec<String> = notes.iter().map(|s| s.to_string()).collect();
     inputs.push("who is the vet for the dog?".into());
@@ -374,7 +374,7 @@ async fn z_image_turbo_makes_a_real_reproducible_image_through_the_service() {
         other => panic!("{other:?}"),
     };
     let a = get(svc.handle(mk(21)).await.unwrap());
-    assert_eq!(ai_kit::modality::png_dims(&a.png), Some((512, 512)));
+    assert_eq!(inference_kit::modality::png_dims(&a.png), Some((512, 512)));
     assert!(a.pixel_stddev > 20.0, "flat image: {}", a.pixel_stddev);
     assert!(OutputCheck::Sane
         .check(&mk(21), &Output::Image(a.clone()))

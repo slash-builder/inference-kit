@@ -1,26 +1,30 @@
 [package]
-name = "ai-kit"
-version = "0.1.0"
-authors = ["Douglas Lockamy <dlockamy@lockamystudios.com>"]
+name = "slashbuilder-inference-kit"
+version = "0.2.0"
 edition = "2021"
-description = "AI Kit — trait-based local inference orchestration for Hearth household clusters. Models are immutable OS resources; inference is household-scoped with capability gating via Score Kit."
-repository = "https://github.com/slash-builder/ai-kit"
+rust-version = "1.89"
+description = "Local-first inference orchestration: a model registry, routing with a fail-closed privacy gate, egress control and a spend ledger, with optional Candle (CPU/CUDA) backends and cloud provider adapters"
+repository = "https://github.com/slash-builder/inference-kit"
+documentation = "https://docs.rs/slashbuilder-inference-kit"
 license = "Apache-2.0"
-keywords = ["inference", "llm", "household", "hearth", "kit"]
-categories = ["machine-learning", "command-line-utilities"]
+readme = "README.md"
+keywords = ["inference", "llm", "candle", "routing", "privacy"]
+categories = ["science", "command-line-utilities"]
 
-# Allow-list of what may ever be packaged. With `include` set, anything not matched
-# here stays out of the .crate, so a stray local file (a .cargo/ directory holding
-# registry credentials, an .env, build output) can never ship by accident. Cargo
-# ignores `exclude` when `include` is set, so there is deliberately no `exclude`.
-# Review `cargo package --list` (and run `make package-check`) when adding to this list.
+# An allow-list, not an exclude: only the library, the binary, the readme, the licence and the changelog can ship, so a
+# stray local file (a `.cargo/` directory holding registry credentials, an `.env`, build output) cannot ship by
+# accident. Cargo ignores `exclude` when `include` is set, so there is deliberately no `exclude`. Review
+# `cargo package --list` (and run `scripts/check-package.sh`) when adding to this list.
 include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
+# The library keeps the short name `inference_kit`, so `use inference_kit::...` reads naturally; only the published
+# package name carries the `slashbuilder-` prefix.
 [lib]
+name = "inference_kit"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ai-kit-cli"
+name = "inference-kit"
 path = "src/bin/cli.rs"
 # Always builds. `infer` requires the `candle` feature; without it, it exits
 # with an actionable message instead of failing to compile. `hash`/`cache-stats`
@@ -39,31 +43,12 @@ serde-saphyr = "2.2"
 # Hashing (BLAKE3 for model integrity)
 blake3 = "1"
 
-# Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-
 # Error handling
 thiserror = "1.0"
-anyhow = "1.0"
-
-# Storage Kit integration (models as artifacts)
-# storage-kit = { path = "../storage-kit" }  # Uncomment when storage-kit is ready
-
-# Service Kit integration (observability)
-# service-kit = { path = "../service-kit" }  # Uncomment when service-kit is ready
-
-# Score Kit integration (capability grants)
-# score-kit = { path = "../score-kit" }  # Uncomment when score-kit is ready
-
-# Message Kit integration (async fallback over Hearth)
-# message-kit = { path = "../message-kit" }  # Uncomment when message-kit is available
-# prost = "0.12"
-# prost-types = "0.12"
 
 # ML framework (Candle primary, TFLite secondary).
 # Optional + feature-gated (see [features] below) so the default `cargo
-# build`/`cargo test` (what Jenkinsfile runs, no flags) never touches these —
+# build`/`cargo test` (no flags) never touches these —
 # only `--features candle` pulls them in. CPU-only by default on purpose: no
 # cuda/metal/accelerate, so the default build is uniform across macOS and Linux.
 # GPU is the separate opt-in `cuda` feature below (needs a CUDA toolkit at build time).
@@ -84,48 +69,46 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 
 # Utility
 uuid = { version = "1.0", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-hex = "0.4"
-memmap2 = "0.9"  # For RO mmap of model weights
+# Used only by the Candle text backend and the Claude proxy (an RFC 3339 timestamp), so optional.
+chrono = { version = "0.4", optional = true, features = ["serde"] }
+# Read-only mmap of model weights, used only by the Candle backends.
+memmap2 = { version = "0.9", optional = true }
 
 [features]
 default = []
-# Real local inference via Candle (POC). Off by default: keeps CI
-# (Jenkinsfile: cargo test / fmt / clippy / build --release, no flags)
-# untouched, since it pulls a real ML toolchain + requires `make fetch-model`
-# to have downloaded weights for anything beyond `cargo build` to be useful.
+# Real local inference via Candle (POC). Off by default: it pulls a real ML toolchain, and
+# anything beyond `cargo build` needs model weights (see `scripts/fetch-model.sh`). Toolchain: on x86-64 it
+# needs Rust 1.94 or newer (candle-core 0.11.1), which is above this crate's `rust-version`; on aarch64 Linux it
+# needs RUSTFLAGS="-C target-feature=+fp16" (gemm-f16 0.19.0). See the README.
 candle = ["text", "image", "embedding"]
 
 # The Candle backends are split by request kind so a build can leave kinds out (`candle` above is the umbrella, unchanged in
 # meaning). `candle-base` is the shared machinery (device choice, VRAM check, BLAKE3 file verification) and the Candle deps.
-candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:memmap2", "dep:chrono"]
 text = ["candle-base"]
 embedding = ["candle-base"]
 image = ["candle-base", "dep:png"]
 
 # NVIDIA GPU inference through Candle's CUDA backend. Implies `candle`. Off by
-# default and NOT part of CI (Jenkinsfile): it needs nvcc + the CUDA runtime
+# default and NOT part of CI: it needs nvcc + the CUDA runtime
 # libraries at build time and an NVIDIA driver at run time. The CPU backend is
 # unchanged without it. See README "GPU (CUDA) — POC".
 cuda = ["candle", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 # Remote proxy backend binding InferenceService to a third-party cloud API
-# (Claude/Anthropic Messages API first). This is explicitly a v0.2+/
-# experimental feature per decision memos #2 and #9 in
-# `ai-kit-unified-design.md` (remote fallback scope, hub relay auth) — both
-# still open, no DJ ruling yet. Off by default for the same reason `candle`
-# is: keeps CI (Jenkinsfile, no flags) untouched. Even compiled in, this
-# backend is inert without an explicit non-empty API key at construction
-# time — see `src/backends/claude_proxy.rs` module doc.
-claude-proxy = ["dep:reqwest"]
+# (Claude/Anthropic Messages API first). Experimental. It sends prompt text to a third
+# party, so it is off by default and, even compiled in, inert without an explicit
+# non-empty API key at construction time. See the `src/backends/claude_proxy.rs`
+# module doc.
+claude-proxy = ["dep:reqwest", "dep:chrono"]
 
-# The Claude Messages API as a ProviderAdapter (see src/providers/anthropic.rs). Off by default; tested against mocks only, no key exists yet.
+# The Claude Messages API as a ProviderAdapter (see src/providers/anthropic.rs). Off by default; tested against mock servers only.
 provider-anthropic = ["dep:reqwest"]
 
 # An adapter for any OpenAI-compatible server (Ollama, llama.cpp server, a SaaS gateway): chat completions and embeddings. Off by default.
 provider-openai-compat = ["dep:reqwest"]
 
-# Google Gemini (generateContent and embedContent) as a ProviderAdapter. Off by default; mocks only, no key exists yet.
+# Google Gemini (generateContent and embedContent) as a ProviderAdapter. Off by default; tested against mock servers only.
 provider-gemini = ["dep:reqwest"]
 
 # The provider conformance suite (src/conformance.rs) for adapters written outside this crate. No extra dependencies.

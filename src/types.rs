@@ -1,4 +1,4 @@
-//! Core types for AI Kit.
+//! Core types for Inference Kit.
 //!
 //! # Design Notes
 //!
@@ -246,12 +246,11 @@ pub struct ModelMetadataExtended {
 /// - `max_tokens`: Maximum completion length.
 /// - `session_id`: For KV cache locality (never reused cross-app).
 ///
-/// TODO #3 (decision memo): Lazy-load is default (minimize footprint);
-/// pre-load is opt-in via config for Cumulus/always-on appliances.
-/// Once DJ rules, add `prefer_preload: bool` field.
+/// Open question (pre-load): lazy-load is the default (minimize footprint); a `prefer_preload: bool` field for
+/// always-on hosts may be added later.
 ///
-/// TODO #7 (decision memo): Quantization fallback strategy.
-/// Add `acceptable_quantizations: Vec<Quantization>` field for app to specify fallback chain.
+/// Open question (quantization fallback): an `acceptable_quantizations: Vec<Quantization>` field may be added so a
+/// caller can specify a fallback chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceParams {
     /// Model to use.

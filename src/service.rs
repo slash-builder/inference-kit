@@ -7,14 +7,13 @@
 //! - Async-first (supports both in-process and Message Kit binding).
 //! - Frozen ABI (conforms to Spec Kit, versioned with semantic versioning).
 //!
-//! # RequestKind Gating (Decision Memo #1)
+//! # RequestKind Gating
 //!
-//! Per decision memo #1, AI Kit trusts Hearth's capability check at call boundary.
-//! When an app calls `infer()`, the Hearth runtime has already verified the capability grant.
-//! AI Kit does NOT call Score Kit directly; it trusts the transport layer.
+//! Inference Kit trusts the capability check made at the call boundary by the host runtime. When a caller invokes
+//! `infer()`, the grant has already been verified; this crate does not call a capability service itself.
+//! [`crate::routed::RoutedRequest::with_granted`] carries that verdict into the router.
 //!
-//! TODO: Once DJ rules, confirm whether AI Kit should add redundant local gating
-//! (unlikely, but security audit may require it).
+//! Open question: whether to add redundant local gating (unlikely, but a security review may ask for it).
 
 use crate::error::Result;
 use crate::types::{CacheStats, InferenceParams, InferenceResponse, SessionId};
@@ -28,8 +27,8 @@ use async_trait::async_trait;
 /// # Examples
 ///
 /// ```no_run
-/// # use ai_kit::InferenceService;
-/// # use ai_kit::types::{InferenceParams, SessionId};
+/// # use inference_kit::InferenceService;
+/// # use inference_kit::types::{InferenceParams, SessionId};
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// # let service: Box<dyn InferenceService> = todo!();
 /// let params = InferenceParams {
@@ -61,24 +60,24 @@ pub trait InferenceService: Send + Sync {
     /// - Validates `params` (model_id, prompt, temperature, etc).
     /// - Looks up model in registry (OS-shipped catalog).
     /// - Checks model availability (not unloaded, quantization available).
-    /// - Performs inference in-process or delegates to Cumulus (remote fallback).
+    /// - Performs inference in-process or delegates to a remote tier (opt-in fallback).
     /// - Returns final completion + metadata.
     ///
     /// # Errors
     ///
     /// - `ModelNotFound`: model_id not in registry.
-    /// - `QuantizationUnsupported`: requested quantization unavailable (per decision memo #7).
+    /// - `QuantizationUnsupported`: requested quantization unavailable.
     /// - `InferenceTimeout`: took longer than SLA (from Score Kit grant).
     /// - `InferenceOom`: model too large for device.
     /// - `InvalidParams`: validation failed.
     /// - `CapabilityDenied`: Hearth capability check failed (design violation if this occurs).
     ///
-    /// # TODO: Open Questions
+    /// # Open questions
     ///
-    /// - Decision memo #2 (remote fallback scope): Should fallback include Quickring cloud hub
-    ///   or only Cumulus? MVP is Cumulus-only; cloud is v0.2+.
-    /// - Decision memo #7 (quantization fallback): Auto-downgrade, fail, or fallback?
-    ///   Current design: fail hard (force explicit fallback).
+    /// - Remote fallback scope: should a fallback reach a cloud hub, or only a peer on the same network? Today the
+    ///   remote tier is opt-in and off by default.
+    /// - Quantization fallback: auto-downgrade, fail, or fall back to a remote tier? Current design: fail hard
+    ///   (the caller must ask for the fallback explicitly).
     async fn infer(&self, params: InferenceParams) -> Result<InferenceResponse>;
 
     /// Load a model into memory (eager).
@@ -97,10 +96,9 @@ pub trait InferenceService: Send + Sync {
     /// - `ModelLoadFailed`: corrupt file, missing permissions, etc.
     /// - `InferenceOom`: model too large for device.
     ///
-    /// # TODO: Decision Memo #3 (pre-load strategy)
+    /// # Open question: pre-load strategy
     ///
-    /// Default is lazy-load (minimize footprint). Pre-load is opt-in via config.
-    /// Once DJ rules, may add `preload_all()` method for Cumulus always-on mode.
+    /// Default is lazy-load (minimize footprint). A `preload_all()` for always-on hosts may be added later.
     async fn load_model(&self, model_id: &str) -> Result<()>;
 
     /// Unload a model from memory (eager).

@@ -1,7 +1,6 @@
 //! The one place YAML is parsed.
 //!
-//! `serde_saphyr` with the strict preset the studio standard requires
-//! (`rust-and-crates-io-standard.md`): the YAML 1.1 words `y`, `yes`, `no`, `on` and `off` stay strings
+//! `serde_saphyr` with the strict preset: the YAML 1.1 words `y`, `yes`, `no`, `on` and `off` stay strings
 //! rather than turning into booleans, and duplicate keys are an error instead of last-one-wins.
 
 use serde::de::DeserializeOwned;

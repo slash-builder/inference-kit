@@ -427,7 +427,7 @@ impl Request {
 }
 
 /// Per-kind size limits, enforced by [`Request::validate`] **before** routing, so an oversized request is refused with
-/// [`AiKitError::RequestTooLarge`] instead of reaching a backend (DJ ruling 2026-10-11: reject, do not crash).
+/// [`AiKitError::RequestTooLarge`] instead of reaching a backend (by design: reject, do not crash).
 ///
 /// These are the kit-wide ceilings; a particular model may allow less (`InferenceOom` still applies for what does not fit).
 /// The figures are proposals from the security review, not benchmarks, and are expected to move.

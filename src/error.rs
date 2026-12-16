@@ -1,16 +1,16 @@
-//! Error types and Result type for AI Kit.
+//! Error types and Result type for Inference Kit.
 //!
 //! # Design Notes
 //!
-//! AI Kit errors map cleanly to Hearth ErrorCode enum for protocol-level errors.
-//! See: <https://github.com/slash-builder/message-kit/blob/main/proto/quickring/v1/message.proto>
+//! Inference Kit errors map to the `ErrorCode` enum of the Message Kit wire protocol, for protocol-level errors.
+//! See: <https://github.com/slash-builder/message-kit/blob/main/proto/quickring/v1/quickring.proto>
 
 use thiserror::Error;
 
-/// Result type for AI Kit operations.
+/// Result type for Inference Kit operations.
 pub type Result<T> = std::result::Result<T, AiKitError>;
 
-/// AI Kit error types.
+/// Inference Kit error types.
 ///
 /// Maps to `quickring.v1.ErrorCode` enum in Message Kit protocol:
 /// - `MODEL_NOT_FOUND = 20`
@@ -34,8 +34,8 @@ pub enum AiKitError {
 
     /// Requested quantization variant is not available locally.
     ///
-    /// Per decision memo #7: App must handle fallback explicitly (Message Kit to Cumulus
-    /// or accept lower quantization). Implicit downgrade violates app's accuracy SLA.
+    /// The caller must handle the fallback explicitly (a remote tier, or accepting a lower quantization). An implicit
+    /// downgrade would violate the caller's accuracy expectations.
     #[error(
         "Quantization {quantization} not available for model {model_id}; available: {available:?}"
     )]
@@ -106,8 +106,8 @@ pub enum AiKitError {
 
     /// RequestKind grant check failed or is missing.
     ///
-    /// Note: Per decision memo #1, AI Kit trusts Hearth's capability check at call boundary.
-    /// This error should only occur if Hearth fails to enforce the check (design violation).
+    /// Inference Kit trusts the capability check made at the call boundary by the host runtime. This error should
+    /// only occur if that check was not enforced (a design violation).
     #[error("Request kind '{request_kind}' is not granted (app '{app_id}', model '{model_id}')")]
     CapabilityDenied {
         app_id: String,
@@ -121,7 +121,7 @@ pub enum AiKitError {
     /// or a response body that didn't match the expected shape.
     ///
     /// Distinct from [`AiKitError::Internal`] on purpose: this is an
-    /// *external* dependency failing, not an AI Kit bug, and callers
+    /// *external* dependency failing, not an Inference Kit bug, and callers
     /// (Message Kit transport, dashboards) may want to treat the two
     /// differently (e.g. retry/backoff heuristics for the former only).
     #[error("Remote backend '{backend}' request failed: {reason}")]
@@ -144,7 +144,7 @@ pub enum AiKitError {
     JsonError(#[from] serde_json::Error),
 }
 
-/// Error codes for the inference wire contract (`hearth.inference.v1`), proposed by messaging-architect (2026-10-10).
+/// Error codes for the inference wire contract (`hearth.inference.v1`), as proposed for the Hearth wire protocol.
 ///
 /// These are carried in an `InferenceError` payload, never in the fabric `RError`/`ErrorCode`: that space is the
 /// fabric's, and the numbers the earlier design used (20-24) are already `TOPIC_INVALID`..`SUBSCRIBE_RATE_LIMITED` there.
