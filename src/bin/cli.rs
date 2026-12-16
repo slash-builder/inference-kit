@@ -85,30 +85,53 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-/// Read `INFERENCE_KIT_<suffix>`, falling back to the deprecated `AI_KIT_<suffix>`. The first time the old name is the one used,
-/// one line goes to stderr that names the old variable and never its value. Nothing is printed to stdout.
+/// One stderr line per `key`, however often it is asked for. Never stdout.
 #[cfg(feature = "candle")]
-fn env_var(suffix: &str) -> Option<String> {
+fn say_once(key: String, line: &str) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
-    static NOTICED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let found = inference_kit::env::lookup(suffix)?;
-    if let Some(notice) = found.notice() {
-        let first = NOTICED
-            .get_or_init(Default::default)
-            .lock()
-            .map(|mut s| s.insert(suffix.to_string()))
-            .unwrap_or(true);
-        if first {
-            eprintln!("{notice}");
+    static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let first = SAID
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut s| s.insert(key))
+        .unwrap_or(true);
+    if first {
+        eprintln!("{line}");
+    }
+}
+
+/// Read `INFERENCE_KIT_<suffix>`, falling back to the deprecated `AI_KIT_<suffix>`. The first time the old name is the one used,
+/// one line goes to stderr that names the old variable and never its value. A variable that is set but is not valid UTF-8 is treated
+/// as unset, with one stderr line that names it and never shows its value. Nothing is printed to stdout.
+#[cfg(feature = "candle")]
+fn env_var(suffix: &str) -> Option<String> {
+    use inference_kit::env::Lookup;
+    match inference_kit::env::lookup_detailed(suffix) {
+        Lookup::Unset => None,
+        Lookup::Found(found) => {
+            if let Some(notice) = found.notice() {
+                say_once(format!("deprecated:{suffix}"), &notice);
+            }
+            Some(found.into_value())
+        }
+        l @ Lookup::NotUnicode { .. } => {
+            if let (Some(line), Lookup::NotUnicode { name }) = (l.invalid_notice(), &l) {
+                say_once(format!("invalid:{name}"), &line);
+            }
+            None
         }
     }
-    Some(found.into_value())
 }
 
 #[cfg(feature = "candle")]
 fn default_catalog_path() -> String {
-    env_var("MODEL_DIR").unwrap_or_else(|| "./dev-models".to_string()) + "/catalog.yaml"
+    // An empty value is "not set" here, so it is the default directory and not a catalog at the filesystem root. (The library rule in
+    // `inference_kit::env` is that a set new name wins even when empty, so an empty new value also hides the old name.)
+    env_var("MODEL_DIR")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "./dev-models".to_string())
+        + "/catalog.yaml"
 }
 
 #[cfg(feature = "candle")]
@@ -1442,7 +1465,9 @@ mod tests {
         let victim = victim_dir.path().join("victim.txt");
         std::fs::write(&victim, "precious").unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        // where the original implementation wrote: `<temp_dir>/ik-verify-<pid>.py`
+        // The original implementation wrote `<temp_dir>/ak-verify-<pid>.py` (its scratch prefix was `ak-verify-`; it is `ik-verify-`
+        // now). The symlink is planted at the *current* prefix on purpose: a regression to a predictable path under today's name would
+        // be written through it, and the test would catch that.
         let old_path = tmp
             .path()
             .join(format!("ik-verify-{}.py", std::process::id()));

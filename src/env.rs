@@ -1,5 +1,8 @@
 //! The environment variables this crate reads, and the rule for reading them.
 //!
+//! **Internal to the `inference-kit` binary and the tests; not covered by semver.** This module is hidden from the
+//! documentation and may change or disappear in any release. The library itself reads none of these variables.
+//!
 //! Every variable is spelled `INFERENCE_KIT_<NAME>`. Before 0.2.0 was published the prefix was `AI_KIT_`; the old spelling is
 //! still honoured as a fallback, so an existing deployment keeps working:
 //!
@@ -101,18 +104,65 @@ pub fn var(suffix: &str) -> Option<String> {
 
 /// [`lookup`] against a caller-supplied environment (a test, or a host that keeps its own).
 pub fn lookup_with(suffix: &str, get: impl Fn(&str) -> Option<OsString>) -> Option<EnvValue> {
-    let make = |value: OsString, deprecated: bool| {
-        value.into_string().ok().map(|value| EnvValue {
+    match lookup_detailed_with(suffix, get) {
+        Lookup::Found(v) => Some(v),
+        Lookup::Unset | Lookup::NotUnicode { .. } => None,
+    }
+}
+
+/// What a lookup found: nothing, a value, or a variable that is set but is not valid Unicode (which is treated as unset, and
+/// reported so that the caller can say so).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// Neither name is set.
+    Unset,
+    /// A value, under the new or the deprecated name.
+    Found(EnvValue),
+    /// The variable that decided the lookup (the new name if it is set, else the old one) is set but not valid Unicode, so it is
+    /// ignored. `name` is the variable's name; its value is never reported.
+    NotUnicode {
+        /// The full name of the variable.
+        name: String,
+    },
+}
+
+impl Lookup {
+    /// A one-line message for [`Lookup::NotUnicode`] (the name, never the value), else `None`.
+    pub fn invalid_notice(&self) -> Option<String> {
+        match self {
+            Lookup::NotUnicode { name } => Some(format!(
+                "inference-kit: environment variable {name} is not valid UTF-8 and was ignored"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// [`lookup`], but a variable that is set and not valid Unicode is reported as [`Lookup::NotUnicode`] instead of looking unset.
+pub fn lookup_detailed(suffix: &str) -> Lookup {
+    lookup_detailed_with(suffix, |name| std::env::var_os(name))
+}
+
+/// [`lookup_detailed`] against a caller-supplied environment.
+pub fn lookup_detailed_with(suffix: &str, get: impl Fn(&str) -> Option<OsString>) -> Lookup {
+    let make = |name: String, value: OsString, deprecated: bool| match value.into_string() {
+        Ok(value) => Lookup::Found(EnvValue {
             value,
             suffix: suffix.to_string(),
             deprecated,
-        })
+        }),
+        Err(_) => Lookup::NotUnicode { name },
     };
     // The new name is set: it wins, and the old name is not even read.
-    if let Some(v) = get(&format!("{PREFIX}{suffix}")) {
-        return make(v, false);
+    let new = format!("{PREFIX}{suffix}");
+    if let Some(v) = get(&new) {
+        return make(new, v, false);
     }
-    get(&format!("{DEPRECATED_PREFIX}{suffix}")).and_then(|v| make(v, true))
+    let old = format!("{DEPRECATED_PREFIX}{suffix}");
+    match get(&old) {
+        Some(v) => make(old, v, true),
+        None => Lookup::Unset,
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +224,31 @@ mod tests {
             );
             assert!(lookup_with("DEVICE", |n| e.get(n).cloned()).is_none());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_non_unicode_old_value_with_the_new_name_unset_is_unset_and_reported_by_name_only() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut e = HashMap::new();
+        e.insert(
+            "AI_KIT_MODEL_DIR".to_string(),
+            OsString::from_vec(b"/secret\xff\xfe".to_vec()),
+        );
+        assert!(lookup_with("MODEL_DIR", |n| e.get(n).cloned()).is_none());
+        let l = lookup_detailed_with("MODEL_DIR", |n| e.get(n).cloned());
+        assert_eq!(
+            l,
+            Lookup::NotUnicode {
+                name: "AI_KIT_MODEL_DIR".into()
+            }
+        );
+        let n = l.invalid_notice().unwrap();
+        assert!(
+            n.contains("AI_KIT_MODEL_DIR") && n.contains("not valid UTF-8"),
+            "{n}"
+        );
+        assert!(!n.contains("secret") && !format!("{l:?}").contains("secret"));
     }
 
     #[test]

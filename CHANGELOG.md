@@ -25,10 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The environment variables are `INFERENCE_KIT_*` (formerly `AI_KIT_*`).** The new name is preferred; the old name is
   still read when the new one is unset (when both are set the new one wins and the old one is ignored, never combined).
   The library prints nothing; the `inference-kit` binary prints one stderr line, naming the old variable and never its
-  value, the first time it uses an old name. New module `inference_kit::env` (`lookup`, `var`, `lookup_with`,
-  `VARIABLES`). Renamed (none is a secret): `DEVICE`, `MODEL_DIR`, `TEST_MODEL`, `MM_CATALOG`, `ZIMAGE_NATIVE`,
+  value, the first time it uses an old name. A variable that is set but is not valid UTF-8 is treated as unset, with a
+  one-line stderr notice that names it and never shows its value; an empty `MODEL_DIR` is the default directory. The
+  helper module `inference_kit::env` is hidden from the documentation and internal to the binary and the tests, not
+  covered by semver. Renamed (none is a secret): `DEVICE`, `MODEL_DIR`, `TEST_MODEL`, `MM_CATALOG`, `ZIMAGE_NATIVE`,
   `ZIMAGE_GGUF`, `ZIMAGE_REF`, `OLLAMA_MODEL`, `OLLAMA_URL`, `OLLAMA_CTX`, `LIVE_URL`, `LIVE_MODEL`, `LIVE_CTX` and
   `LIVE_EXPECT`; the README has the table.
+- The exec verifier's scratch directory prefix changed from `ak-verify-` to `ik-verify-` (a name nothing should rely on).
 - The MSRV is declared (`rust-version = "1.89"`) and tested in CI for the default build and the provider features. The `candle` feature needs Rust 1.94 or newer on x86-64 (`candle-core` 0.11.1 does not compile on earlier compilers there), and `RUSTFLAGS="-C target-feature=+fp16"` on aarch64 Linux (`gemm-f16` 0.19.0); see the README.
 - Removed the unused dependencies `anyhow`, `hex`, `tracing` and `tracing-subscriber`; `chrono` and `memmap2` are now optional and only built with the features that use them (`candle-base`, `claude-proxy`).
 - `Cargo.lock` is now committed, and CI builds with `--locked`.

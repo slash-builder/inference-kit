@@ -48,6 +48,7 @@ pub mod cache;
 pub mod conformance;
 pub mod credentials;
 pub mod egress;
+#[doc(hidden)]
 pub mod env;
 pub mod error;
 pub mod hybrid;
