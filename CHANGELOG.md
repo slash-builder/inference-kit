@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - The private build files (`Makefile`, the agent context file) and links to private planning documents; the
-  provisional "decision memo" notes in the API documentation, which are now plain "open question" notes.
+  provisional design-note references in the API documentation, which are now plain "open question" notes.
 
 ### Added
 - **Reasoning switched off, and checked.** `OpenAiCompatConfig::reasoning` (`Reasoning::ServerDefault`, the default and the old behaviour, or `Reasoning::Off`). `Off` sends `"chat_template_kwargs": {"enable_thinking": false}` and checks every reply: a non-empty `reasoning_content` or `reasoning` field, or a non-empty `<think>` block opening the content (or one that never closes), is the new `ProviderError::ReasoningNotOff` (`reasoning_not_off`; not retryable; counts against the provider's health), never an answer, as is a line holding only `</think>` with no opening tag before it (a template that opens the block in the prompt). An empty `<think></think>` block is removed from the answer. Refusals and content-filter results are never reclassified. Only the `<think>` tag form is recognised in the content. Measured against a real llama.cpp server: a reasoning model thinks by default there unless told otherwise.

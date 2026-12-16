@@ -3445,9 +3445,10 @@ mod tests {
         assert_eq!(ledger.spent(), embed_worst(&ledger, &["hi"]));
 
         let ledger = Arc::new(Ledger::new(10_000_000));
-        // A closed loopback port. Windows reports the refusal only after several seconds (SYN retransmits), so the deadlines
-        // are generous: a short connect timeout would turn the refusal into `Timeout` there. Either way nothing was sent, which
-        // the ledger assertion below checks.
+        // A closed loopback port. This test requires `Network` (a refused connection is a network fault), not `Timeout` (a
+        // deadline expired). Windows reports the refusal only after several seconds (SYN retransmits), so the deadlines are
+        // generous: a short connect timeout would end the attempt first and turn the refusal into `Timeout` there. Either
+        // way nothing was sent, which the ledger assertion below checks.
         let a = saas_at(
             "http://127.0.0.1:1",
             key_source(),

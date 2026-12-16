@@ -1,6 +1,6 @@
 # CI for a public SlashBuilder Kit.
 #
-# Every job is skipped while the repository is private (private repositories build on Jenkins). Nothing here publishes.
+# Nothing here publishes.
 #
 # Feature sets. `default = []`, so a plain `cargo test` builds only the core crate. `PROVIDERS` and `candle` are the two
 # other sets that CI builds, lints and tests. The `cuda` feature is NOT built here: it needs nvcc and an NVIDIA driver,
@@ -27,7 +27,6 @@ env:
 
 jobs:
   lint:
-    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,7 +45,6 @@ jobs:
         run: bash scripts/check-package.sh
 
   test:
-    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +73,6 @@ jobs:
           RUSTFLAGS: ${{ matrix.candle-rustflags }}
 
   msrv:
-    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,7 +97,6 @@ jobs:
       - run: cargo +1.94 check --locked --features candle
 
   supply-chain:
-    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,7 +108,7 @@ jobs:
       - run: cargo deny check          # advisories, licenses, bans, sources (deny.toml)
 
   semver:
-    if: ${{ !github.event.repository.private && github.event_name == 'pull_request' }}   # private repositories build on Jenkins
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,7 +129,6 @@ jobs:
           fi
 
   hygiene:
-    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -143,4 +138,4 @@ jobs:
         run: |
           set -eu
           if git ls-files | grep -E '(^|/)(AGENT\.md|CLAUDE\.md|\.gitmodules|Makefile|Jenkinsfile[^/]*)$|^\.claude/|^\.cargo/'; then echo "forbidden file tracked"; exit 1; fi
-          if git grep -n -I -E 'softsurve\.com|192\.168\.[0-9]+\.[0-9]+|\bjbot\b|dlockamy/(vault|agents|skills|context)|lockamy-studios/|lockamystudios|registry = "lockamy"' -- . ':!deny.toml' ':!.github/workflows/ci.yml'; then echo "internal reference found"; exit 1; fi
+          if git grep -n -I -E 'softsurve\.com|192\.168\.[0-9]+\.[0-9]+|\bjbot\b|dlockamy/(vault|agents|skills|context)|lockamy-studios/|lockamystudios|registry = "lockamy"|DJ ruling|[Dd]ecision[ -]memo' -- . ':!deny.toml' ':!.github/workflows/ci.yml'; then echo "internal reference found"; exit 1; fi
