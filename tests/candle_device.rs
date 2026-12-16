@@ -7,7 +7,7 @@
 //! 2. **Run when a CUDA device is present** (`cargo test --features cuda`): the
 //!    VRAM pre-check. Skipped (with a message) on a box without a GPU.
 //! 3. **`#[ignore]`d, need weights** (`make fetch-model`, or point
-//!    `AI_KIT_MODEL_DIR` / `AI_KIT_TEST_MODEL` at a catalog): the real
+//!    `INFERENCE_KIT_MODEL_DIR` / `INFERENCE_KIT_TEST_MODEL` at a catalog): the real
 //!    smoke tests and the request-isolation check that justifies reusing one
 //!    `ModelWeights` across requests.
 //!
@@ -16,7 +16,7 @@
 #![cfg(feature = "candle")]
 
 use inference_kit::{
-    InferenceKitError, CandleInferenceService, DevicePreference, InferenceParams, InferenceService,
+    CandleInferenceService, DevicePreference, InferenceKitError, InferenceParams, InferenceService,
 };
 use std::io::Write;
 
@@ -173,10 +173,10 @@ fn describe_cuda_devices_lists_the_gpu() {
 // ---------------------------------------------------------------- group 3
 
 fn real_service(device: DevicePreference) -> (CandleInferenceService, String) {
-    let dir = std::env::var("AI_KIT_MODEL_DIR").unwrap_or_else(|_| "./dev-models".to_string());
-    let model = std::env::var("AI_KIT_TEST_MODEL").unwrap_or_else(|_| "tinyllama".to_string());
+    let dir = inference_kit::env::var("MODEL_DIR").unwrap_or_else(|| "./dev-models".to_string());
+    let model = inference_kit::env::var("TEST_MODEL").unwrap_or_else(|| "tinyllama".to_string());
     let svc = CandleInferenceService::with_device(&format!("{dir}/catalog.yaml"), device)
-        .expect("catalog missing: run `make fetch-model` or set AI_KIT_MODEL_DIR");
+        .expect("catalog missing: run `make fetch-model` or set INFERENCE_KIT_MODEL_DIR");
     (svc, model)
 }
 

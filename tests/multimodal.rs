@@ -5,17 +5,17 @@
 //! 1. **Always run** (`cargo test --features candle`): the honest-failure paths. No weights needed. A model of the
 //!    wrong kind, a file that does not match its catalog hash, bad parameters and the wrong request kind must each give a
 //!    specific, typed error and never touch a backend.
-//! 2. **`#[ignore]`d, need weights**: real images and real embeddings. Point `AI_KIT_MM_CATALOG` at a catalog with an
+//! 2. **`#[ignore]`d, need weights**: real images and real embeddings. Point `INFERENCE_KIT_MM_CATALOG` at a catalog with an
 //!    `sd-turbo` (image) and a `minilm` (embedding) entry (a catalog like the one `scripts/fetch-model.sh` writes, with those two entries added):
 //!
-//!      AI_KIT_MM_CATALOG=/tmp/ak-models-mm/catalog.yaml cargo test --release --features cuda --test multimodal -- --ignored --test-threads=1
+//!      INFERENCE_KIT_MM_CATALOG=/tmp/ik-models-mm/catalog.yaml cargo test --release --features cuda --test multimodal -- --ignored --test-threads=1
 
 #![cfg(feature = "candle")]
 
 use inference_kit::routed::TierBackend;
 use inference_kit::{
-    InferenceKitError, CandleEmbeddingService, CandleImageService, CandleInferenceService,
-    DevicePreference, EmbeddingParams, ImageGenParams, InferenceParams, InferenceService,
+    CandleEmbeddingService, CandleImageService, CandleInferenceService, DevicePreference,
+    EmbeddingParams, ImageGenParams, InferenceKitError, InferenceParams, InferenceService,
     MultiHybridService, Output, OutputCheck, Request, RequestKind, RequestService, RoutePolicy,
     RoutedRequest,
 };
@@ -207,12 +207,11 @@ async fn an_explicit_cuda_device_that_is_missing_fails_for_every_backend() {
 // ------------------------------------------------------------ group 2
 
 fn real_catalog() -> String {
-    std::env::var("AI_KIT_MM_CATALOG")
-        .expect("set AI_KIT_MM_CATALOG to a catalog with sd-turbo and minilm")
+    inference_kit::env::var("MM_CATALOG")
+        .expect("set INFERENCE_KIT_MM_CATALOG to a catalog with sd-turbo and minilm")
 }
 fn device() -> DevicePreference {
-    std::env::var("AI_KIT_DEVICE")
-        .ok()
+    inference_kit::env::var("DEVICE")
         .and_then(|d| d.parse().ok())
         .unwrap_or(DevicePreference::Cpu)
 }

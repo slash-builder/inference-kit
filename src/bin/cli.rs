@@ -85,9 +85,30 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// Read `INFERENCE_KIT_<suffix>`, falling back to the deprecated `AI_KIT_<suffix>`. The first time the old name is the one used,
+/// one line goes to stderr that names the old variable and never its value. Nothing is printed to stdout.
+#[cfg(feature = "candle")]
+fn env_var(suffix: &str) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static NOTICED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let found = inference_kit::env::lookup(suffix)?;
+    if let Some(notice) = found.notice() {
+        let first = NOTICED
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut s| s.insert(suffix.to_string()))
+            .unwrap_or(true);
+        if first {
+            eprintln!("{notice}");
+        }
+    }
+    Some(found.into_value())
+}
+
 #[cfg(feature = "candle")]
 fn default_catalog_path() -> String {
-    env::var("AI_KIT_MODEL_DIR").unwrap_or_else(|_| "./dev-models".to_string()) + "/catalog.yaml"
+    env_var("MODEL_DIR").unwrap_or_else(|| "./dev-models".to_string()) + "/catalog.yaml"
 }
 
 #[cfg(feature = "candle")]
@@ -126,7 +147,7 @@ async fn cmd_infer_async(args: &[String]) -> ExitCode {
         flag_value(args, "--session-id").map(inference_kit::types::SessionId::from_string);
     let catalog_path = flag_value(args, "--catalog").unwrap_or_else(default_catalog_path);
     let device = match flag_value(args, "--device")
-        .or_else(|| env::var("AI_KIT_DEVICE").ok())
+        .or_else(|| env_var("DEVICE"))
         .map(|v| v.parse::<DevicePreference>())
         .transpose()
     {
@@ -308,7 +329,7 @@ async fn cmd_bench_async(args: &[String]) -> ExitCode {
         .unwrap_or(3);
     let catalog_path = flag_value(args, "--catalog").unwrap_or_else(default_catalog_path);
     let device = match flag_value(args, "--device")
-        .or_else(|| env::var("AI_KIT_DEVICE").ok())
+        .or_else(|| env_var("DEVICE"))
         .map(|v| v.parse::<DevicePreference>())
         .transpose()
     {
@@ -505,7 +526,7 @@ fn scratch_name_at(nanos: u128) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     format!(
-        "ak-verify-{}-{nanos:x}-{}",
+        "ik-verify-{}-{nanos:x}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     )
@@ -731,7 +752,7 @@ fn parse_privacy(s: &str) -> inference_kit::Privacy {
 #[cfg(feature = "candle")]
 fn device_flag(args: &[String]) -> inference_kit::DevicePreference {
     flag_value(args, "--device")
-        .or_else(|| env::var("AI_KIT_DEVICE").ok())
+        .or_else(|| env_var("DEVICE"))
         .and_then(|v| v.parse().ok())
         .unwrap_or_default()
 }
@@ -1421,10 +1442,10 @@ mod tests {
         let victim = victim_dir.path().join("victim.txt");
         std::fs::write(&victim, "precious").unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        // where the original implementation wrote: `<temp_dir>/ak-verify-<pid>.py`
+        // where the original implementation wrote: `<temp_dir>/ik-verify-<pid>.py`
         let old_path = tmp
             .path()
-            .join(format!("ak-verify-{}.py", std::process::id()));
+            .join(format!("ik-verify-{}.py", std::process::id()));
         symlink(&victim, &old_path).unwrap();
         std::env::set_var("TMPDIR", tmp.path());
 
@@ -1453,7 +1474,7 @@ mod tests {
         let program = "import os, stat\n\
                        assert os.listdir('.') == [], os.listdir('.')\n\
                        assert stat.S_IMODE(os.stat('.').st_mode) == 0o700\n\
-                       assert os.path.basename(os.getcwd()).startswith('ak-verify-')\n";
+                       assert os.path.basename(os.getcwd()).startswith('ik-verify-')\n";
         assert!(run_in_scratch(
             tmp.path(),
             "python3",
@@ -1486,7 +1507,7 @@ mod tests {
         // a plain `false` that leaves nothing behind
         assert!(!run_in_scratch(
             tmp.path(),
-            "ak-no-such-interpreter",
+            "ik-no-such-interpreter",
             "x = 1",
             Duration::from_secs(1)
         ));
