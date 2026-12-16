@@ -1,64 +1,31 @@
-//! AI Kit — Trait-based local inference orchestration for Hearth household clusters.
+//! Inference Kit: local-first inference orchestration.
 //!
 //! # Overview
 //!
-//! AI Kit is a hybrid tier kit providing inference orchestration across Hearth devices.
-//! Models are immutable OS resources (shipped signed, verified at boot). Inference is
-//! household-scoped with capability gating via Score Kit and observability via Service Kit.
+//! One inference API over local models and, only when you opt in, cloud providers. The default build is
+//! local-only and sends nothing anywhere: every request that could leave the machine passes an explicit,
+//! fail-closed privacy gate first. Models are immutable, hash-verified resources.
+//!
+//! The crate provides a model registry (a YAML catalog with BLAKE3-verified files), the [`InferenceService`] trait,
+//! Candle backends for text, image and embedding requests (feature `candle`, CPU by default and CUDA behind `cuda`),
+//! a router and planner that choose between local and cloud tiers, and an egress layer (policy, credential sources,
+//! spend ledger and provider adapters) for the opt-in cloud features.
 //!
 //! # Core Design Principles
 //!
-//! 1. **Models are OS resources** — shipped signed in the image, immutable post-deploy.
-//! 2. **No weights over network (MVP)** — local-only; cloud fallback is v0.2+ feature.
-//! 3. **Trait-based API** — dual-layer (Rust trait + Message Kit binding).
-//! 4. **KV cache isolation** — per-session, never reused cross-app.
-//! 5. **Audit trail immutable** — kernel audit daemon or separate store.
-//! 6. **Score Kit gates capability** — authorization at call boundary.
-//! 7. **Versions lock at install** — no auto-upgrade; rebuild required.
-//! 8. **Inference-only** — no training, fine-tuning, or backprop.
+//! 1. **Models are immutable resources**: referenced by catalog entry and verified by BLAKE3 hash on load.
+//! 2. **No weights over the network at runtime**: the only download is the explicit developer fetch script,
+//!    outside any production path.
+//! 3. **Trait-based API**: callers see [`InferenceService`], never a framework type.
+//! 4. **KV cache isolation**: per session, never reused across callers.
+//! 5. **Private by default**: content never reaches a cloud tier unless the caller marks it shareable.
+//! 6. **Inference only**: no training, fine-tuning or backpropagation.
 //!
-//! # Architecture
+//! # Cloud features and data egress
 //!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────┐
-//! │  Household Hearth Cluster                               │
-//! ├─────────────────────────────────────────────────────────┤
-//! │                                                           │
-//! │  App (Pi5, embedded)                                    │
-//! │  ├─ Trait call: ai_kit::infer("llama2-7b", prompt)  │
-//! │  └─ In-process, RO mmap, 1–10ms                        │
-//! │                                                           │
-//! │  App (Cumulus, always-on)                              │
-//! │  ├─ Trait call: same API                               │
-//! │  └─ Or Message Kit RPC for load distribution           │
-//! │                                                           │
-//! │  ┌────────────────────────────────────────────┐        │
-//! │  │  AI Kit Service (Trait + Message Kit)      │        │
-//! │  ├────────────────────────────────────────────┤        │
-//! │  │ • Model Registry (catalog.yaml, YAML)      │        │
-//! │  │ • Inference Engine (trait-based)           │        │
-//! │  │ • Model Cache (RO mmap, per-model)         │        │
-//! │  │ • KV Cache (per-session, LRU)              │        │
-//! │  │ • Message Kit Binding (async fallback)     │        │
-//! │  └────────────────────────────────────────────┘        │
-//! │         ↓           ↓            ↓          ↓           │
-//! │         │           │            │          │           │
-//! │      ┌──┴───┐  ┌────┴──┐  ┌─────┴──┐  ┌────┴────┐     │
-//! │      │      │  │       │  │        │  │         │      │
-//! │   Storage Kit Score Kit Service Kit Spec Kit Device Kit │
-//! │   (models)  (caps, rate) (metrics) (conformance) (vRAM) │
-//! │                                                           │
-//! │  /usr/share/models/ (OS-shipped, RO, signed)           │
-//! │  ├─ llama2-7b-q4/ (weights.bin, meta.json)             │
-//! │  ├─ whisper-tiny/ (model.bin, meta.json)               │
-//! │  └─ ...                                                  │
-//! │                                                           │
-//! │  Audit Trail (kernel audit daemon or Service Kit)      │
-//! │  ├─ Model name, device, latency, app_id, timestamp     │
-//! │  └─ Never: plaintext prompts, outputs                   │
-//! │                                                           │
-//! └─────────────────────────────────────────────────────────┘
-//! ```
+//! `claude-proxy`, `provider-anthropic`, `provider-gemini` and `provider-openai-compat` can send prompt text to a
+//! third party. They are off by default, each is inert without an explicit credential, and the egress policy and the
+//! spend ledger sit in front of them. Read the module documentation of the adapter you enable.
 
 #[cfg(any(feature = "candle-base", feature = "claude-proxy"))]
 pub mod backends;

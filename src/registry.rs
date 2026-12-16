@@ -12,7 +12,7 @@
 //!
 //! # Invariant
 //!
-//! Models are OS resources (decision invariant #1). They ship signed with the OS image
+//! Models are immutable resources. In a production layout they ship signed with the OS image
 //! and are verified at boot. Registry is immutable post-deployment.
 //!
 //! # TODO

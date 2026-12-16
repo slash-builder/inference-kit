@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - first public release (date set when published)
+
+> The crate was developed privately, under the name "AI Kit" (package `ai-kit`, binary `ai-kit-cli`), before this
+> release. The entries below are that history, kept as written, so they still use the old names; nothing before
+> 0.2.0 was published to crates.io.
+
+### Changed
+
+- **Published to crates.io as `slashbuilder-inference-kit`.** The library name is now `inference_kit` (it was
+  `ai_kit`) and the command-line binary is `inference-kit` (it was `ai-kit-cli`). **Breaking for anyone who built
+  from git:** change `use ai_kit::...` to `use inference_kit::...`, and `ai-kit-cli` to `inference-kit`. The error
+  type `AiKitError` and the `AI_KIT_*` environment variables keep their names for now.
+- The MSRV is declared (`rust-version = "1.89"`) and tested in CI.
+- `Cargo.lock` is now committed, and CI builds with `--locked`.
+- `cargo-deny` runs in CI. One advisory is acknowledged in `deny.toml` with a reason and a review date (`chrono`
+  is flagged unmaintained, `RUSTSEC-2026-0543`; no vulnerability).
+
+### Removed
+
+- The private build files (`Makefile`, the agent context file) and links to private planning documents; the
+  provisional "decision memo" notes in the API documentation, which are now plain "open question" notes.
+
 ### Added
 - **Reasoning switched off, and checked.** `OpenAiCompatConfig::reasoning` (`Reasoning::ServerDefault`, the default and the old behaviour, or `Reasoning::Off`). `Off` sends `"chat_template_kwargs": {"enable_thinking": false}` and checks every reply: a non-empty `reasoning_content` or `reasoning` field, or a non-empty `<think>` block opening the content (or one that never closes), is the new `ProviderError::ReasoningNotOff` (`reasoning_not_off`; not retryable; counts against the provider's health), never an answer, as is a line holding only `</think>` with no opening tag before it (a template that opens the block in the prompt). An empty `<think></think>` block is removed from the answer. Refusals and content-filter results are never reclassified. Only the `<think>` tag form is recognised in the content. Measured against a real llama.cpp server: a reasoning model thinks by default there unless told otherwise.
 - **`OpenAiCompatAdapter::probe_context()`**, the warm-up check for a declared context. It **calibrates first**: two small filler prompts (about 1 KB and 4 KB) give bytes per token from the *difference* in the server's reported `prompt_tokens` (so the chat template's fixed overhead cancels; clamped to 1.5 to 8 bytes per token, so no prompt is over 8 bytes per declared token). Then **one** full-size prompt of about 90% of `context_tokens` (unique filler, prefix cache off, reasoning switch applied) gives the verdict, so a typical server reads two small prompts and one full one, not two full ones. If calibration cannot be done (no counts, equal counts, or a context too small for the 4 KB sample) it falls back to a starting estimate of 5 bytes per token. A full prompt refused as too long is retried once, shorter, before it is `Failed(ContextOverflow)`. At most `PROBE_ATTEMPTS` = 4 prompts are sent (two samples, the full prompt, one retry). Returns a `ContextProbe` with a `ProbeVerdict`: `Fits`, `Cut` (the server cuts long prompts, including one that reads in full below its real context and cuts only above it), `Failed(ProviderError)` (for example a server that runs out of graphics memory on the full prompt and drops the connection, after answering short prompts normally), `Unmeasured`, or `NotProbed(NotProbedReason)` (no context declared, a provider or model outside the home, a context too small or above `PROBE_MAX_CONTEXT`: nothing is sent). `ContextProbe::prompt_tokens` and `seconds` describe the full-size prompt, not the samples. Tested against fake servers, and run once against a real llama.cpp server (a working layout: `Fits`; one that ran out of graphics memory on a full prompt: `Failed`); a server that cuts above its real context (Ollama) is covered by the fake server only.
@@ -101,8 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On an RTX 3060 with Llama-3.2-3B: ~89 tok/s decode and ~1,600 tok/s prompt processing versus 2.3 and 3 on the CPU.
 - `ClaudeProxyInferenceService` (`src/backends/claude_proxy.rs`), feature-gated
   behind `claude-proxy` (off by default): an `InferenceService` backend that
-  proxies `infer()` to Anthropic's Messages API. **Experimental, v0.2+ scope
-  per decision memos #2/#9 — not yet ruled on for a real household product.**
+  proxies `infer()` to Anthropic's Messages API. **Experimental.**
   Inert without an explicit `api_key`. See README "Cloud Proxy Inference —
   Claude/Anthropic" and the module's own doc comment for the full caveat.
 - Initial Rust crate scaffold (v0.1.0-dev).
@@ -130,34 +151,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - LRU eviction logic with TTL.
 - Service Kit observability bridge.
 - Score Kit capability checks.
-
-## [v0.1.0] — Not Yet Released
-
-Target: Q4 2026 (MVP local-only inference).
-
-### Planned
-- Core trait + in-process sync API.
-- Lazy-load by default (minimize footprint).
-- Candle + optional TFLite bindings.
-- Model integrity verification (BLAKE3).
-- VRAM queries via Device Kit.
-- Latency metrics via Service Kit.
-- Structured error handling (Hearth ErrorCode).
-
-### Dependencies
-- Awaiting DJ ruling on 10 open design questions (decision memos #1–#10).
-- Awaiting Storage Kit v2 (model artifact persistence).
-- Awaiting Message Kit proto finalization (async fallback RPC).
-- Awaiting Score Kit (capability grants).
-- Awaiting Service Kit (observability).
-- Awaiting Spec Kit (conformance validation).
-
-### Invariants (Locked)
-1. Models are OS resources (immutable).
-2. No weights over network (MVP).
-3. Trait-based API (frozen).
-4. KV cache isolation (per-session).
-5. Audit trail immutable (always-on).
-6. Score Kit gates capability (single source of truth).
-7. Versions lock at install (no auto-upgrade).
-8. Inference-only (no training/fine-tuning).

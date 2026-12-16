@@ -14,16 +14,16 @@ use std::fs::File;
 use std::io::Read;
 use std::str::FromStr;
 
-/// Where a model runs. The default for [`CandleInferenceService::new`] is
+/// Where a model runs. The default for `CandleInferenceService::new` is
 /// [`DevicePreference::Cpu`], so nothing changes unless a caller opts in.
 ///
 /// # No silent fallback
 ///
 /// `Cuda(n)` means exactly that device: if it is not there, or the model does
-/// not fit in its free memory, `load_model` **fails** (see invariant "fail
-/// hard on OOM / no degrade"). Only `Auto` chooses for you, and it picks CUDA
+/// not fit in its free memory, `load_model` **fails** (by design: fail
+/// hard on OOM, no degrade). Only `Auto` chooses for you, and it picks CUDA
 /// device 0 when one is usable and the CPU otherwise; the choice is visible
-/// afterwards through [`CandleInferenceService::device_of`], never hidden.
+/// afterwards through `CandleInferenceService::device_of`, never hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevicePreference {
     /// Run on the CPU (the default).
@@ -531,7 +531,7 @@ pub(crate) fn cuda_device(ordinal: usize) -> std::result::Result<(Device, String
 #[cfg(not(feature = "cuda"))]
 pub(crate) fn cuda_device(ordinal: usize) -> std::result::Result<(Device, String), String> {
     Err(format!(
-        "CUDA device {ordinal} requested, but this ai-kit was built without the `cuda` \
+        "CUDA device {ordinal} requested, but this inference-kit was built without the `cuda` \
          feature (rebuild with `--features cuda`)"
     ))
 }
@@ -594,7 +594,7 @@ pub(crate) fn check_vram(_device: &Device, _model: &ModelMetadata) -> Result<()>
 }
 
 /// One line per usable CUDA device (`cuda:0 NVIDIA GeForce RTX 3060, 11.4/12.0 GB free`),
-/// or a single line saying why there are none. For `ai-kit-cli devices`.
+/// or a single line saying why there are none. For `inference-kit devices`.
 pub fn describe_cuda_devices() -> Vec<String> {
     #[cfg(feature = "cuda")]
     {

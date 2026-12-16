@@ -16,7 +16,7 @@
 //!
 //! # Invariant
 //!
-//! Per decision invariant #4: KV caches are never reused cross-app (privacy isolation).
+//! KV caches are never reused cross-app (privacy isolation).
 //! Design ensures that if two apps use the same model in parallel, their KV states
 //! are completely isolated (keyed by app_id + session_id).
 //!

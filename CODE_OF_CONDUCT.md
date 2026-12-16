@@ -1,56 +1,70 @@
-# SlashBuilder Code of Conduct
+# Code of Conduct
 
-## Our Pledge
+This project adopts the **Contributor Covenant, version 2.1** as its Code
+of Conduct. The canonical text — including the full pledge, standards,
+enforcement responsibilities, and scope — is available at:
 
-In the interest of fostering an open and welcoming environment, we as
-contributors and maintainers pledge to making participation in our project and
-our community a harassment-free experience for everyone, regardless of age, body
-size, disability, ethnicity, sex characteristics, gender identity and expression,
-level of experience, education, socio-economic status, nationality, personal
-appearance, race, religion, or sexual identity and orientation.
+> https://www.contributor-covenant.org/version/2/1/code_of_conduct/
 
-## Our Standards
+The summary and the reporting channel below are the project-specific
+adoption notes; in any conflict between this file and the canonical
+Covenant text, the Covenant text prevails.
 
-Examples of behavior that contributes to creating a positive environment
-include:
+## In short
 
-* Using welcoming and inclusive language
-* Being respectful of differing opinions, viewpoints, and experiences
-* Gracefully accepting constructive criticism
-* Focusing on what is best for the community
-* Showing empathy towards other community members
+Everyone interacting in this project's spaces — issues, pull requests,
+code review, discussions, social channels, and public events where you
+represent the project — is expected to:
 
-Examples of unacceptable behavior by participants include:
+- Be welcoming and respectful regardless of background, experience, or
+  identity.
+- Engage with empathy and assume good intent.
+- Give and gracefully accept constructive feedback.
+- Take responsibility for mistakes, apologise sincerely, and learn from
+  them.
+- Prioritise what's best for the overall community.
 
-* The use of sexualized language or imagery and unwelcome sexual attention or
-  advances
-* Trolling, insulting/derogatory comments, and personal or political attacks
-* Public or private harassment
-* Publishing others' private information, such as a physical or electronic
-  address, without explicit permission
-* Other conduct which could reasonably be considered inappropriate in a
-  professional setting
+Unacceptable behaviour includes harassment, personal attacks,
+discriminatory language, public or private abuse, publishing others'
+private information without consent, and any conduct a reasonable person
+would consider inappropriate in a professional setting.
+
+## Reporting
+
+Reports of unacceptable behaviour can be sent to
+**conduct@slashbuilder.com**. All reports are kept confidential.
+Maintainers are obliged to respect the privacy and safety of the
+reporter; we will not name a reporter without their consent.
+
+If a maintainer is themselves the subject of a complaint, escalate to
+another maintainer or to the contact above with a note flagging the
+conflict; the report will be handled by someone not involved.
 
 ## Enforcement
 
-Project maintainers are responsible for clarifying the standards of acceptable
-behavior and are expected to take appropriate and fair corrective action in
-response to any instances of unacceptable behavior.
-
-Project maintainers have the right and responsibility to remove, edit, or
-reject comments, commits, code, wiki edits, issues, and other contributions
-that are not aligned to this Code of Conduct, or to ban temporarily or
-permanently any contributor for other behaviors that they deem inappropriate,
-threatening, offensive, or harmful.
+Maintainers will follow the **Community Impact Guidelines** described in
+the canonical Covenant text — correction, warning, temporary ban,
+permanent ban — in determining the consequences for any action they deem
+in violation of this Code.
 
 ## Scope
 
-This Code of Conduct applies both within project spaces and in public spaces
-when an individual is representing the project or its community.
+This Code of Conduct applies within all project spaces and in public
+spaces when an individual is representing the project or its community.
+Examples include using an official email address, posting via an official
+social media account, or acting as an appointed representative at an
+online or offline event.
 
 ## Attribution
 
-This Code of Conduct is adapted from the [Contributor Covenant][homepage], version 1.4,
-available at https://www.contributor-covenant.org/version/1/4/code_of_conduct.html
+This Code of Conduct is adapted from the
+[Contributor Covenant](https://www.contributor-covenant.org), version
+2.1, available at
+https://www.contributor-covenant.org/version/2/1/code_of_conduct/. The
+Covenant is licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-[homepage]: https://www.contributor-covenant.org
+---
+
+Adopted: 2026-05-31
+Maintainer contact: conduct@slashbuilder.com

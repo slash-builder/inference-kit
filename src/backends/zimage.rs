@@ -1146,7 +1146,7 @@ mod tests {
 
     fn env(k: &str) -> String {
         std::env::var(k)
-            .unwrap_or_else(|_| panic!("set {k} (see zimage_ref_dump.py in the studio vault)"))
+            .unwrap_or_else(|_| panic!("set {k} (a reference-dump input for this test)"))
     }
 
     /// Compare against `zimage_ref_dump.py` output: prompt embeddings, the latents after every step from the same noise, and the image.

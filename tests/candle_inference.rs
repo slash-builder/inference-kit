@@ -9,7 +9,7 @@
 
 #![cfg(feature = "candle")]
 
-use ai_kit::{CandleInferenceService, InferenceParams, InferenceService};
+use inference_kit::{CandleInferenceService, InferenceParams, InferenceService};
 
 #[tokio::test]
 #[ignore]

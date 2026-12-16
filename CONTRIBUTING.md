@@ -1,122 +1,98 @@
-# Contributing to AI Kit
+# Contributing to Inference Kit
 
-Thank you for your interest in contributing to AI Kit! This document provides guidelines for contributions.
+Thanks for your interest. Contributions are welcome: bug reports, feature requests, documentation improvements and code patches.
+
+## Quick reference
+
+| Item | Value |
+|---|---|
+| Licence | Apache-2.0 |
+| Sign-off | `git commit -s` (Developer Certificate of Origin) |
+| Required approver | A code owner: see [`.github/CODEOWNERS`](.github/CODEOWNERS) |
+| CI | GitHub Actions, on every pull request |
+| Conduct | [Contributor Covenant 2.1](CODE_OF_CONDUCT.md); reports to `conduct@slashbuilder.com` |
+| Security | [SECURITY.md](SECURITY.md); never a public issue |
+
+## Before you start
+
+Open an issue first for substantial design changes: new public API surfaces, breaking changes, new dependencies, a new provider adapter or any new path by which content can leave the machine. Small changes (typos, doc fixes, small bug fixes) can go straight to a pull request.
+
+### Kit-specific invariants
+
+These are load-bearing and warrant an issue-first discussion:
+
+- **Private by default, fail closed.** A request is private unless the caller says it may be shared; private content never reaches a cloud tier, not first, not as an escalation and not as a fallback after a local error. An unknown value is refused, not allowed.
+- **Nothing leaves the machine unless it is opted in.** `default = []`; every cloud feature is off by default, inert without an explicit credential, and sits behind the egress policy and the spend ledger.
+- **No weights over the network at runtime.** The only download is the developer script `scripts/fetch-model.sh`; no backend fetches anything.
+- **Models are verified.** Every model file is BLAKE3-checked against its catalog entry on load, and the licence guard refuses a model that is not known to permit commercial use unless the caller opts in.
+- **Credentials are never in an error, a log line or a `Debug` output.**
+- **`InferenceService` is the frozen core trait.** New request kinds go through `RequestService`.
+
+## Local development
+
+```sh
+cargo build
+cargo test
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+```
+
+The provider adapters and the Candle backends are behind cargo features, and the default build does not compile them. Run the same three commands for each set CI uses:
+
+```sh
+PROVIDERS=provider-anthropic,provider-openai-compat,provider-gemini,claude-proxy,conformance
+cargo clippy --all-targets --features "$PROVIDERS" -- -D warnings
+cargo test --features "$PROVIDERS"
+
+cargo clippy --all-targets --features candle -- -D warnings
+cargo test --features candle
+```
+
+The `cuda` feature needs the CUDA toolkit and an NVIDIA GPU; CI does not build it. Tests marked `#[ignore]` need model weights (see `scripts/fetch-model.sh` and `tests/multimodal.rs`) and are run by hand.
+
+Requires Rust 1.89 or newer (the declared `rust-version`, checked in CI).
+
+## Code style
+
+- `cargo fmt --all` must produce no diff.
+- `cargo clippy --all-targets -- -D warnings` must pass with zero warnings, with each feature set above.
+- Public items are documented, and `cargo doc` runs with warnings denied.
+- A change that touches the privacy gate, the egress policy, credentials or the spend ledger needs a test that fails without it.
+
+## Continuous integration
+
+Every pull request runs formatting, clippy and rustdoc with each feature set, tests on Linux (x86-64 and arm64), macOS and Windows, the minimum-supported-Rust check, a package-contents check, `cargo-deny` (advisories, licences, sources), `cargo-semver-checks` (once the crate is published), a hygiene check, and a DCO check.
+
+## Pull request process
+
+1. Fork the repository and create a branch from `main`.
+2. Make your changes and sign off each commit with `git commit -s`.
+3. Run the commands above and confirm they pass.
+4. Open a pull request against `main` and address review feedback. A code owner must approve before merge.
+5. The maintainer merges.
+
+## Sign your commits (DCO)
+
+This project uses the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
+By adding a `Signed-off-by` line you certify that you wrote the change or have the right to submit it
+under the project's licence (Apache-2.0).
+
+```sh
+git commit -s -m "your message"      # adds: Signed-off-by: Your Name <you@example.com>
+git rebase --signoff main            # add the line to commits you already made
+```
+
+Use your real name and a working email address. A check on every pull request fails if any
+non-merge commit is missing the line.
+
+Under section 5 of the Apache License 2.0, a contribution you submit is licensed under the same
+terms as the project unless you state otherwise. There is no separate contributor agreement.
 
 ## Code of Conduct
 
-Please read and adhere to our [Code of Conduct](CODE_OF_CONDUCT.md).
+This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). Be kind, assume good intent, and report problems to **conduct@slashbuilder.com**.
 
-## Before You Start
+## About
 
-- Familiarize yourself with the [AI Kit unified design](../../../vault/context/projects/ai-kit-unified-design.md).
-- Check the [open questions and decision memos](../../../vault/context/ai-kit-decision-memos.md) to understand constraints.
-- Review the [locked invariants](../../../vault/context/ai-kit-locked-invariants.md) — they are non-negotiable.
-
-## Development Workflow
-
-### Setup
-
-```bash
-git clone https://github.com/slash-builder/ai-kit.git
-cd ai-kit
-cargo build
-cargo test
-```
-
-### Code Style
-
-```bash
-cargo fmt
-cargo clippy -- -D warnings
-```
-
-### Commit Messages
-
-- Use present tense ("Add feature" not "Added feature").
-- Use imperative mood ("Move cursor to..." not "Moves cursor to...").
-- Limit the first line to 72 characters or less.
-- Reference issues and decisions (e.g., "Refs: decision memo #3", "Fixes: #42").
-
-### Testing
-
-All changes must include tests:
-
-```bash
-cargo test
-```
-
-### Documentation
-
-- Document public APIs with doc comments.
-- Update README.md if adding user-facing features.
-- Note any open questions or TODOs related to pending decisions.
-
-## Decision Memo Dependencies
-
-AI Kit has 10 open design questions. Work that depends on pending decisions should:
-
-1. Add a `TODO` comment referencing the decision memo number.
-2. Stub out the feature with a placeholder or error.
-3. Document the dependency in AGENT.md.
-
-### Example
-
-```rust
-// TODO: Decision memo #3 (pre-load strategy).
-// Once DJ rules, may add `preload_all()` method for Cumulus.
-async fn load_model(&self, model_id: &str) -> Result<()> {
-    // ... lazy-load implementation
-}
-```
-
-## Invariants (Never Break)
-
-The 8 locked invariants are inviolable:
-
-1. Models are OS resources (shipped signed, immutable).
-2. No weights over network (MVP).
-3. Trait-based API (no framework-specific exports).
-4. KV cache isolation (per-session, never cross-app).
-5. Audit trail immutable (always-on).
-6. Score Kit gates capability (single source of truth).
-7. Versions lock at install (no auto-upgrade).
-8. Inference-only (no training, fine-tuning).
-
-Any PR that conflicts with these will be rejected.
-
-## Integration Points
-
-When touching integration surfaces, coordinate with:
-
-- **Message Kit** — async envelope bindings
-- **Storage Kit** — model artifact persistence
-- **Score Kit** — capability grants
-- **Service Kit** — observability
-- **Spec Kit** — conformance validation
-- **Device Kit** — vRAM/quantization hints
-
-## Filing Issues
-
-Include:
-
-- Clear title referencing the component (e.g., "registry: handle missing catalog.yaml").
-- Decision memo dependencies (if any).
-- Reproduction steps (if a bug).
-- Links to related issues or specs.
-
-## Pull Request Process
-
-1. Fork and create a feature branch.
-2. Commit with clear messages.
-3. Ensure all tests pass (`cargo test` + `cargo clippy`).
-4. Update documentation and AGENT.md if needed.
-5. Open a PR with a clear description.
-6. Wait for review from maintainers.
-
-## Questions?
-
-Reach out to the AI Kit PM (TBD once project is elevated). Until then, file an issue or PR.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the Apache 2.0 License.
+Inference Kit is part of the **SlashBuilder Kit ecosystem**. See the [README](README.md) for the project overview.

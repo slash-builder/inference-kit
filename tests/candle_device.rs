@@ -15,7 +15,7 @@
 
 #![cfg(feature = "candle")]
 
-use ai_kit::{
+use inference_kit::{
     AiKitError, CandleInferenceService, DevicePreference, InferenceParams, InferenceService,
 };
 use std::io::Write;
@@ -163,7 +163,7 @@ async fn vram_precheck_fails_hard_before_reading_the_file() {
 #[cfg(feature = "cuda")]
 #[test]
 fn describe_cuda_devices_lists_the_gpu() {
-    let lines = ai_kit::describe_cuda_devices();
+    let lines = inference_kit::describe_cuda_devices();
     assert!(!lines.is_empty());
     if candle_core::utils::cuda_is_available() {
         assert!(lines[0].starts_with("cuda:0 "), "got {lines:?}");

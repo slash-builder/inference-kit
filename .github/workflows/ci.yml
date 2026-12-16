@@ -1,0 +1,136 @@
+# CI for a public SlashBuilder Kit.
+#
+# Every job is skipped while the repository is private (private repositories build on Jenkins). Nothing here publishes.
+#
+# Feature sets. `default = []`, so a plain `cargo test` builds only the core crate. `PROVIDERS` and `candle` are the two
+# other sets that CI builds, lints and tests. The `cuda` feature is NOT built here: it needs nvcc and an NVIDIA driver,
+# which a hosted runner does not have. Tests marked `#[ignore]` need model weights and are run by hand.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"   # weekly: catches new advisories and toolchain changes
+
+permissions:
+  contents: read           # least privilege; jobs that need more declare it themselves
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PROVIDERS: provider-anthropic,provider-openai-compat,provider-gemini,claude-proxy,conformance
+
+jobs:
+  lint:
+    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --features "$PROVIDERS" -- -D warnings
+      - run: cargo clippy --all-targets --locked --features candle -- -D warnings
+      - run: cargo doc --no-deps --locked --features "$PROVIDERS,candle"
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: The package holds nothing it must not
+        run: sh scripts/check-package.sh
+
+  test:
+    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+      - run: cargo test --locked --features "$PROVIDERS"
+        shell: bash
+      # The Candle backends pull in a C++ tokenizer dependency (onig); they are built and tested on Linux and macOS,
+      # not on Windows.
+      - run: cargo test --locked --features candle
+        if: runner.os != 'Windows'
+
+  msrv:
+    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["rust_version"])')" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install stable "${{ steps.msrv.outputs.version }}" --profile minimal
+      # The committed lockfile tracks the newest dependencies, some of which may need a newer compiler than the MSRV.
+      # Resolve a lockfile that respects the declared rust-version, then check with the MSRV toolchain.
+      - name: Resolve dependencies for the MSRV
+        run: |
+          rm Cargo.lock
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+      - run: cargo +${{ steps.msrv.outputs.version }} check --locked
+      - run: cargo +${{ steps.msrv.outputs.version }} check --locked --features "$PROVIDERS"
+      - run: cargo +${{ steps.msrv.outputs.version }} check --locked --features candle
+
+  supply-chain:
+    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny
+      - run: cargo deny check          # advisories, licenses, bans, sources (deny.toml)
+
+  semver:
+    if: ${{ !github.event.repository.private && github.event_name == 'pull_request' }}   # private repositories build on Jenkins
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-semver-checks
+      - name: cargo semver-checks (skipped until the crate is first published)
+        run: |
+          set -eu
+          # cargo-semver-checks compares against the latest version on crates.io and fails when there is none yet.
+          if curl -fsS -A "ci-semver-check" https://crates.io/api/v1/crates/slashbuilder-inference-kit >/dev/null; then
+            cargo semver-checks --features "$PROVIDERS,candle"
+          else
+            echo "slashbuilder-inference-kit is not on crates.io yet: nothing to compare against, skipping"
+          fi
+
+  hygiene:
+    if: ${{ !github.event.repository.private }}   # private repositories build on Jenkins; this runs once the repository is public
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No internal references, private submodules or agent context in a public repo
+        run: |
+          set -eu
+          # TODO(public flip): the Jenkinsfile is still tracked while the repository is private; it is exempt here and
+          # in the grep below. When it is removed, add `Jenkinsfile[^/]*` to this pattern and drop `':!Jenkinsfile'`.
+          if git ls-files | grep -E '(^|/)(AGENT\.md|CLAUDE\.md|\.gitmodules|Makefile)$|^\.claude/|^\.cargo/'; then echo "forbidden file tracked"; exit 1; fi
+          if git grep -n -I -E 'softsurve\.com|192\.168\.[0-9]+\.[0-9]+|\bjbot\b|dlockamy/(vault|agents|skills|context)|lockamy-studios/|lockamystudios|registry = "lockamy"' -- . ':!deny.toml' ':!.github/workflows/ci.yml' ':!Jenkinsfile'; then echo "internal reference found"; exit 1; fi

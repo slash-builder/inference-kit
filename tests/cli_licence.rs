@@ -1,6 +1,6 @@
 //! The licence rule is the same for every command that loads a model the user names on the command line.
 //!
-//! These run the real `ai-kit-cli` binary against a catalog whose weights do not exist: a command that gets past the licence check
+//! These run the real `inference-kit` binary against a catalog whose weights do not exist: a command that gets past the licence check
 //! fails later with a different message, which is how "refused for the licence" is told from "got as far as loading".
 #![cfg(feature = "candle")]
 
@@ -52,7 +52,7 @@ fn catalog() -> (tempfile::TempDir, String) {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ai-kit-cli"))
+    Command::new(env!("CARGO_BIN_EXE_inference-kit"))
         .args(args)
         .output()
         .unwrap()
@@ -74,7 +74,7 @@ fn invocations<'a>(
     id_image: &'a str,
 ) -> Vec<(&'static str, Vec<&'a str>)> {
     // never written: every case here stops before generating anything
-    let out = "/nonexistent-dir/ai-kit-licence-test.png";
+    let out = "/nonexistent-dir/inference-kit-licence-test.png";
     vec![
         (
             "infer --model",

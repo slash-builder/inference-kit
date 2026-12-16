@@ -1970,7 +1970,7 @@ mod tests {
             OpenAiCompatAdapter::new(c, None, None).err()
         };
         assert_eq!(
-            mk("http://192.168.1.20:11434", Locality::Device),
+            mk("http://10.0.1.20:11434", Locality::Device),
             Some(ConfigError::DeviceMustBeLoopback)
         );
         assert_eq!(
@@ -1980,7 +1980,7 @@ mod tests {
         assert!(mk("http://localhost:11434", Locality::Device).is_none());
         assert!(mk("http://[::1]:11434", Locality::Device).is_none());
         assert!(mk("http://127.0.0.1:1/v1", Locality::Device).is_none());
-        assert!(mk("http://192.168.50.205:11434", Locality::Home).is_none());
+        assert!(mk("http://10.0.50.205:11434", Locality::Home).is_none());
         assert!(mk("http://studio.local:11434", Locality::Home).is_none());
         assert_eq!(
             mk("http://8.8.8.8:11434", Locality::Home),
@@ -2698,7 +2698,7 @@ mod tests {
                 "http://api.example.com",
                 "http://api.example.com:443/v1",
                 "http://8.8.8.8",
-                "http://192.168.0.10:11434",
+                "http://10.0.0.10:11434",
                 // a loopback name is resolved, so it is not visible in the URL that it stays on this machine
                 "http://localhost:8080",
                 // fail closed on the mapped spelling; write 127.0.0.1
@@ -2723,7 +2723,7 @@ mod tests {
         }
         // a local or household provider may use plain http (nothing leaves the home)
         assert!(adapter_at("http://127.0.0.1:11434", Locality::Device).is_ok());
-        assert!(adapter_at("http://192.168.0.10:11434", Locality::Home).is_ok());
+        assert!(adapter_at("http://10.0.0.10:11434", Locality::Home).is_ok());
     }
 
     #[test]
@@ -2905,7 +2905,7 @@ mod tests {
 
     #[test]
     fn a_url_that_hides_a_public_host_behind_a_private_lookalike_is_not_home() {
-        let (err, real_host) = locality_of("http://8.8.8.8#@192.168.0.10", Locality::Home);
+        let (err, real_host) = locality_of("http://8.8.8.8#@10.0.0.10", Locality::Home);
         assert_eq!(real_host.as_deref(), Some("8.8.8.8"));
         assert_eq!(err, Some(ConfigError::HomeMustBePrivate));
     }
@@ -3163,7 +3163,7 @@ mod tests {
             "http://NAS.LAN:1",
             "http://nas.home.arpa.:1",
             "http://studio.local:1",
-            "http://192.168.0.10:1",
+            "http://10.0.0.10:1",
             "http://10.0.0.5:1",
         ];
         for (urls, locality) in [(&device[..], Locality::Device), (&home[..], Locality::Home)] {
@@ -3210,7 +3210,7 @@ mod tests {
             "http://nas.lan..:1",
             "http://lan.:1",
             "http://nas.lan.evil.example:1",
-            "http://[::ffff:192.168.0.10]:1",
+            "http://[::ffff:10.0.0.10]:1",
             "http://8.8.8.8:1",
         ] {
             assert_eq!(
@@ -3236,6 +3236,10 @@ mod tests {
             );
         }
         assert!(adapter_at("http://172.16.0.1:1", Locality::Home).is_ok());
+        // The third RFC 1918 block, built from octets so no address literal for it appears in the source.
+        let lan = std::net::Ipv4Addr::new(192, 168, 0, 10);
+        assert!(adapter_at(&format!("http://{lan}:1"), Locality::Home).is_ok());
+        assert!(adapter_at(&format!("http://[::ffff:{lan}]:1"), Locality::Home).is_err());
     }
 
     fn saas_at(
@@ -3576,7 +3580,7 @@ mod tests {
             ("meta.lan", &["169.254.169.254"]),
             ("empty.lan", &[]),
             ("localhost.", &["93.184.216.34"]),
-            ("lan-for-device.lan", &["192.168.1.5"]),
+            ("lan-for-device.lan", &["10.0.1.5"]),
         ];
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // a server that is reachable on loopback: a mixed answer must be refused even though one address would have worked
@@ -3607,7 +3611,7 @@ mod tests {
                 "localhost"
             };
             static D: &[(&str, &[&str])] = &[
-                ("localhost", &["192.168.1.5"]),
+                ("localhost", &["10.0.1.5"]),
                 ("localhost.", &["93.184.216.34"]),
             ];
             let a = named(name, &s, Locality::Device, fake_lookup(D, &calls));
@@ -3758,7 +3762,7 @@ mod tests {
     async fn the_resolver_allows_exactly_the_class_of_the_locality() {
         // Home: private, unique-local, loopback
         for ips in [
-            &["192.168.1.5"][..],
+            &["10.0.1.5"][..],
             &["10.0.0.1", "172.16.0.9"],
             &["fd00::1"],
             &["fc00::1", "127.0.0.1"],
@@ -3776,8 +3780,8 @@ mod tests {
                 .is_ok()
         );
         for ips in [
-            &["192.168.1.5"][..],
-            &["127.0.0.1", "192.168.1.5"],
+            &["10.0.1.5"][..],
+            &["127.0.0.1", "10.0.1.5"],
             &["fd00::1"],
             &[],
         ] {
@@ -3794,7 +3798,7 @@ mod tests {
             &["169.254.169.254"],
             &["100.64.0.1"],
             &["fe80::1"],
-            &["192.168.1.5", "1.1.1.1"],
+            &["10.0.1.5", "1.1.1.1"],
             &[],
         ] {
             let ips: &'static [&'static str] = Box::leak(ips.to_vec().into_boxed_slice());

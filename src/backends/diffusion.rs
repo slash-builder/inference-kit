@@ -15,7 +15,7 @@
 //! # Licence, read before shipping
 //!
 //! The dev weights (`stabilityai/sd-turbo`) are under Stability AI's non-commercial research licence. They are a development
-//! default so the *backend* can be tested end to end. A product needs a commercially licensed model; the studio's higher-quality
+//! default so the *backend* can be tested end to end. A product needs a commercially licensed model; the higher-quality
 //! local model (Z-Image-Turbo, Apache-2.0) cannot be run by Candle 0.11 on a 12 GB card (no quantised loader, no offload), which is why
 //! it is not the default here.
 //!
