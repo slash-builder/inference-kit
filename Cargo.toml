@@ -15,7 +15,7 @@ categories = ["science", "command-line-utilities"]
 # stray local file (a `.cargo/` directory holding registry credentials, an `.env`, build output) cannot ship by
 # accident. Cargo ignores `exclude` when `include` is set, so there is deliberately no `exclude`. Review
 # `cargo package --list` (and run `scripts/check-package.sh`) when adding to this list.
-include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 # The library keeps the short name `inference_kit`, so `use inference_kit::...` reads naturally; only the published
 # package name carries the `slashbuilder-` prefix.
@@ -31,8 +31,9 @@ path = "src/bin/cli.rs"
 # work unconditionally.
 
 [dependencies]
-# Core async runtime
-tokio = { version = "1", features = ["rt", "macros", "io-util", "fs", "sync"] }
+# Async runtime. Used only by the Candle backends and the command-line binary (`candle-base`), and by the OpenAI-compatible
+# adapter (`spawn_blocking` for DNS); the core crate needs none, so it is optional. The tests use it through dev-dependencies.
+tokio = { version = "1", optional = true, features = ["rt", "macros", "io-util", "fs", "sync"] }
 async-trait = "0.1"
 
 # Serialization
@@ -84,8 +85,8 @@ candle = ["text", "image", "embedding"]
 
 # The Candle backends are split by request kind so a build can leave kinds out (`candle` above is the umbrella, unchanged in
 # meaning). `candle-base` is the shared machinery (device choice, VRAM check, BLAKE3 file verification) and the Candle deps.
-candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:memmap2", "dep:chrono"]
-text = ["candle-base"]
+candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:memmap2", "dep:tokio"]
+text = ["candle-base", "dep:chrono"]
 embedding = ["candle-base"]
 image = ["candle-base", "dep:png"]
 
@@ -106,7 +107,7 @@ claude-proxy = ["dep:reqwest", "dep:chrono"]
 provider-anthropic = ["dep:reqwest"]
 
 # An adapter for any OpenAI-compatible server (Ollama, llama.cpp server, a SaaS gateway): chat completions and embeddings. Off by default.
-provider-openai-compat = ["dep:reqwest"]
+provider-openai-compat = ["dep:reqwest", "dep:tokio"]
 
 # Google Gemini (generateContent and embedContent) as a ProviderAdapter. Off by default; tested against mock servers only.
 provider-gemini = ["dep:reqwest"]
@@ -115,6 +116,7 @@ provider-gemini = ["dep:reqwest"]
 conformance = []
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "io-util", "fs", "sync"] }
 # Test fixtures
 tokio-test = "0.4"
 tempfile = "3"
