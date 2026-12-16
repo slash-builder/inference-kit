@@ -37,6 +37,8 @@ Version 0.2.0 is the first public release. The crate was developed privately und
 | `claude-proxy` | `ClaudeProxyInferenceService`: proxies `infer()` to Anthropic's Messages API (experimental) |
 | `conformance` | The provider conformance suite, for adapters written outside this crate |
 
+**Toolchain notes for the `candle` feature.** The crate's minimum supported Rust version (1.89) covers the default build and the provider features. The `candle` feature builds on that version on aarch64 (for example Apple silicon), but **on x86-64 it needs Rust 1.94 or newer**: `candle-core` 0.11.1 calls `core::arch::x86_64::__cpuid_count` without an `unsafe` block, which earlier compilers reject (tested: 1.89 to 1.93 fail, 1.94.1 builds). On **aarch64 Linux**, `gemm-f16` 0.19.0 (a Candle dependency) needs the fp16 CPU feature enabled at build time, or compilation stops with `instruction requires: fullfp16`: build with `RUSTFLAGS="-C target-feature=+fp16"` (the CPU must support it at run time; Apple silicon already does). Both are upstream issues; CI works around them as above.
+
 ## Design Principles
 
 1. **Models are immutable resources**: referenced by catalog entry and verified by BLAKE3 hash on load.

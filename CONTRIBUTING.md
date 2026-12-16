@@ -51,7 +51,7 @@ cargo test --features candle
 
 The `cuda` feature needs the CUDA toolkit and an NVIDIA GPU; CI does not build it. Tests marked `#[ignore]` need model weights (see `scripts/fetch-model.sh` and `tests/multimodal.rs`) and are run by hand.
 
-Requires Rust 1.89 or newer (the declared `rust-version`, checked in CI).
+Requires Rust 1.89 or newer (the declared `rust-version`, checked in CI). The exception is the `candle` feature, which needs Rust 1.94 or newer on x86-64, and `RUSTFLAGS="-C target-feature=+fp16"` on aarch64 Linux (see the README).
 
 ## Code style
 

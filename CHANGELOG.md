@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ai_kit`) and the command-line binary is `inference-kit` (it was `ai-kit-cli`). **Breaking for anyone who built
   from git:** change `use ai_kit::...` to `use inference_kit::...`, and `ai-kit-cli` to `inference-kit`. The error
   type `AiKitError` and the `AI_KIT_*` environment variables keep their names for now.
-- The MSRV is declared (`rust-version = "1.89"`) and tested in CI.
+- The MSRV is declared (`rust-version = "1.89"`) and tested in CI for the default build and the provider features. The `candle` feature needs Rust 1.94 or newer on x86-64 (`candle-core` 0.11.1 does not compile on earlier compilers there), and `RUSTFLAGS="-C target-feature=+fp16"` on aarch64 Linux (`gemm-f16` 0.19.0); see the README.
+- Removed the unused dependencies `anyhow`, `hex`, `tracing` and `tracing-subscriber`; `chrono` and `memmap2` are now optional and only built with the features that use them (`candle-base`, `claude-proxy`).
 - `Cargo.lock` is now committed, and CI builds with `--locked`.
 - `cargo-deny` runs in CI. One advisory is acknowledged in `deny.toml` with a reason and a review date (`chrono`
   is flagged unmaintained, `RUSTSEC-2026-0543`; no vulnerability).
