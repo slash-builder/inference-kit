@@ -1,0 +1,60 @@
+# BenixOS Kit service manifest for Inference Kit (line 0.2, row 10).
+# Replace entry.sha256 with the built binary's lowercase SHA-256 at package/lock time.
+schema = 1
+kind   = "kit-service"
+
+[kit]
+name    = "inference"
+version = "0.2.0"
+benixos = "0.2"
+class   = "system"
+
+[service]
+hearth    = "benixos.inference/1"
+entry     = { form = "binary", path = "libexec/benixos/benixos-inference", sha256 = "0000000000000000000000000000000000000000000000000000000000000000" }
+exec      = "native"
+placement = "node-local"
+needs     = { gpu = "optional" }
+requires  = ["storage@1"]
+provides  = ["inference@1"]
+
+[service.grants]
+inference_run   = "run an inference request"
+inference_admin = "manage models and routing"
+
+[service.limits]
+memory_mb  = 2048
+cpu_shares = 200
+pids       = 128
+
+[service.state]
+partitions = ["household/shared"]
+dir        = "inference"
+
+[[cli.verb]]
+name = "infer"
+op   = "infer"
+help = "Run an inference request"
+
+[[cli.verb]]
+name = "backends"
+op   = "backends.list"
+help = "List compiled inference backends"
+
+[[cli.verb]]
+name = "models"
+op   = "models.list"
+help = "List registered models"
+
+[[cli.verb]]
+name = "classify"
+op   = "route.classify"
+help = "Classify a prompt for hybrid routing"
+
+[[doctor.check]]
+id       = "backends-ready"
+severity = "info"
+
+[[doctor.check]]
+id       = "router-ready"
+severity = "warn"
