@@ -52,6 +52,7 @@ pub mod egress;
 pub mod env;
 pub mod error;
 pub mod hybrid;
+pub mod kit_service;
 mod licence;
 pub mod modality;
 pub mod model_card;

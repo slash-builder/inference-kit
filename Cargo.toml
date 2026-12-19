@@ -15,7 +15,7 @@ categories = ["science", "command-line-utilities"]
 # stray local file (a `.cargo/` directory holding registry credentials, an `.env`, build output) cannot ship by
 # accident. Cargo ignores `exclude` when `include` is set, so there is deliberately no `exclude`. Review
 # `cargo package --list` (and run `scripts/check-package.sh`) when adding to this list.
-include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = ["/src/**", "/tests/**", "/Cargo.toml", "/kit.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 # The library keeps the short name `inference_kit`, so `use inference_kit::...` reads naturally; only the published
 # package name carries the `slashbuilder-` prefix.
@@ -26,6 +26,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "inference-kit"
 path = "src/bin/cli.rs"
+
+[[bin]]
+name = "benixos-inference"
+path = "src/bin/benixos-inference.rs"
 # Always builds. `infer` requires the `candle` feature; without it, it exits
 # with an actionable message instead of failing to compile. `hash`/`cache-stats`
 # work unconditionally.
