@@ -123,7 +123,7 @@ jobs:
           set -eu
           # cargo-semver-checks compares against the latest version on crates.io and fails when there is none yet.
           if curl -fsS -A "ci-semver-check" https://crates.io/api/v1/crates/slashbuilder-inference-kit >/dev/null; then
-            cargo semver-checks --features "$PROVIDERS,candle"
+            cargo semver-checks --only-explicit-features --features "$PROVIDERS,candle"
           else
             echo "slashbuilder-inference-kit is not on crates.io yet: nothing to compare against, skipping"
           fi
