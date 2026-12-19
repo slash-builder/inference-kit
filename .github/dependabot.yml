@@ -3,8 +3,11 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+  # R25 decision 9 (0.2 row 24): cargo version-update PRs disabled (security alerts only);
+  # routine bumps ride the deps-policy train with delta tarball audits.
   - package-ecosystem: cargo
     directory: /
     schedule: { interval: weekly }
+    open-pull-requests-limit: 0
     cooldown:
       default-days: 7
