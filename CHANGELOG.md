@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Dropped the unmaintained `chrono` dependency (RUSTSEC-2026-0543); `CacheStats` timestamps are now formatted
+  from `std::time::SystemTime` with identical RFC 3339 output, and the advisory ignore is removed from `deny.toml`.
+- `tokenizers` 0.20 to 0.23 with the pure-Rust `fancy-regex` feature, removing the native `onig` / `onig_sys`
+  dependency and the duplicate `tokenizers` copy already pulled in by `candle-core`.
+- `thiserror` 1.0 to 2.0.
+
 ## [0.2.0] - first public release (date set when published)
 
 > The crate was developed privately, under the name "AI Kit" (package `ai-kit`, binary `ai-kit-cli`), before this

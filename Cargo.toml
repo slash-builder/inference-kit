@@ -49,7 +49,7 @@ serde-saphyr = "2.2"
 blake3 = "1"
 
 # Error handling
-thiserror = "1.0"
+thiserror = "2.0"
 
 # ML framework (Candle primary, TFLite secondary).
 # Optional + feature-gated (see [features] below) so the default `cargo
@@ -60,7 +60,7 @@ thiserror = "1.0"
 candle-core = { version = "0.11", optional = true }
 candle-nn = { version = "0.11", optional = true }
 candle-transformers = { version = "0.11", optional = true }
-tokenizers = { version = "0.20", optional = true, default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
 # PNG encoder for the image backend (pure Rust).
 png = { version = "0.17", optional = true }
 # tflite = "0.1"  # Optional TensorFlow Lite, still deferred
@@ -74,8 +74,6 @@ reqwest = { version = "0.12", optional = true, default-features = false, feature
 
 # Utility
 uuid = { version = "1.0", features = ["v4", "serde"] }
-# Used only by the Candle text backend and the Claude proxy (an RFC 3339 timestamp), so optional.
-chrono = { version = "0.4", optional = true, features = ["serde"] }
 # Read-only mmap of model weights, used only by the Candle backends.
 memmap2 = { version = "0.9", optional = true }
 
@@ -90,7 +88,7 @@ candle = ["text", "image", "embedding"]
 # The Candle backends are split by request kind so a build can leave kinds out (`candle` above is the umbrella, unchanged in
 # meaning). `candle-base` is the shared machinery (device choice, VRAM check, BLAKE3 file verification) and the Candle deps.
 candle-base = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:memmap2", "dep:tokio"]
-text = ["candle-base", "dep:chrono"]
+text = ["candle-base"]
 embedding = ["candle-base"]
 image = ["candle-base", "dep:png"]
 
@@ -105,7 +103,7 @@ cuda = ["candle", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cud
 # party, so it is off by default and, even compiled in, inert without an explicit
 # non-empty API key at construction time. See the `src/backends/claude_proxy.rs`
 # module doc.
-claude-proxy = ["dep:reqwest", "dep:chrono"]
+claude-proxy = ["dep:reqwest"]
 
 # The Claude Messages API as a ProviderAdapter (see src/providers/anthropic.rs). Off by default; tested against mock servers only.
 provider-anthropic = ["dep:reqwest"]

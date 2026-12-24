@@ -82,6 +82,8 @@ pub mod router;
 mod sensitive_header;
 pub mod service;
 pub mod structured;
+#[cfg(any(feature = "text", feature = "claude-proxy"))]
+mod timestamp;
 pub mod types;
 mod yaml;
 

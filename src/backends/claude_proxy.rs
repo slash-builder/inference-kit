@@ -343,7 +343,7 @@ impl InferenceService for ClaudeProxyInferenceService {
             sessions_active: 0,
             cache_size_bytes: 0,
             cache_hit_rate: 0.0,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::timestamp::now_rfc3339(),
         })
     }
 

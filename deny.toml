@@ -9,7 +9,6 @@ yanked = "deny"            # a dependency that was yanked is a build we should n
 # error here until the Kit lists it below WITH a reason and a review date, so it can never be silently ignored.
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "paste (unmaintained proc-macro) via gemm via candle-core; upstream's choice. Review 2027-01-16; drop when candle moves off it." },
-  { id = "RUSTSEC-2026-0543", reason = "chrono is flagged unmaintained (no vulnerability). It is used for two RFC 3339 timestamps (`Utc::now().to_rfc3339()`) and nothing else; replace it with `time` or std before 1.0. Review 2027-01-16." },
 ]
 
 [licenses]
