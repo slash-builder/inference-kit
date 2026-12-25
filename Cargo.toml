@@ -122,7 +122,7 @@ tokio = { version = "1", features = ["rt", "macros", "io-util", "fs", "sync"] }
 # Test fixtures
 tokio-test = "0.4"
 tempfile = "3"
-mockall = "0.12"
+mockall = "0.15"
 wiremock = "0.6"
 
 [profile.release]
