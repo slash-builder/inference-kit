@@ -505,7 +505,7 @@ impl InferenceService for CandleInferenceService {
             sessions_active: kv_cache.len() as u32,
             cache_size_bytes: kv_cache.total_size_bytes(),
             cache_hit_rate: 0.0, // not tracked in this POC
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::timestamp::now_rfc3339(),
         })
     }
 
